@@ -100,14 +100,19 @@ func ApplyDynamicOutputRunway(generic map[string]interface{}, promptTokens, attW
 	}
 	isFileWrite := false
 	checkToolMap := func(m map[string]interface{}) {
-		if fn, ok := m["function"].(map[string]interface{}); ok {
-			name, _ := fn["name"].(string)
-			ln := strings.ToLower(name)
-			if strings.Contains(ln, "write") || strings.Contains(ln, "replace") || strings.Contains(ln, "edit") {
-				isFileWrite = true
-			}
+		name := ""
+		switch fn := m["function"].(type) {
+		case map[string]interface{}:
+			name, _ = fn["name"].(string)
+		case map[string]string:
+			name = fn["name"]
+		}
+		ln := strings.ToLower(name)
+		if strings.Contains(ln, "write") || strings.Contains(ln, "replace") || strings.Contains(ln, "edit") {
+			isFileWrite = true
 		}
 	}
+
 	switch tools := generic["tools"].(type) {
 	case []interface{}:
 		for _, t := range tools {
