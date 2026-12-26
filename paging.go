@@ -1643,7 +1643,10 @@ func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines i
 	if json.Unmarshal([]byte(argsJSON), &args) != nil {
 		return false, ""
 	}
-	filePath, _ := args["file_path"].(string)
+	filePath, _ := args["filePath"].(string)
+	if filePath == "" {
+		filePath, _ = args["file_path"].(string)
+	}
 	if filePath == "" {
 		filePath, _ = args["path"].(string)
 	}

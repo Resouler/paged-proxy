@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -834,8 +835,15 @@ func (s *ProxyServer) handleAutoConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	proxyV1 := fmt.Sprintf("http://127.0.0.1:%s/v1", port)
 	home, _ := os.UserHomeDir()
+	appData := os.Getenv("APPDATA")
+	if appData == "" {
+		appData = filepath.Join(home, "AppData", "Roaming")
+	}
+	openCodeGlobal := filepath.Join(home, ".config", "opencode", "opencode.json")
 	candidates := []string{
-		filepath.Join(home, ".config", "opencode", "opencode.json"),
+		openCodeGlobal,
+		filepath.Join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
+		filepath.Join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "cline_mcp_settings.json"),
 		filepath.Join(home, ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
 		filepath.Join(home, ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "cline_mcp_settings.json"),
 	}
@@ -844,6 +852,11 @@ func (s *ProxyServer) handleAutoConfig(w http.ResponseWriter, r *http.Request) {
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
 			found = append(found, p)
+		}
+	}
+	if len(found) == 0 {
+		if _, err := exec.LookPath("opencode"); err == nil {
+			found = append(found, openCodeGlobal)
 		}
 	}
 
@@ -870,18 +883,46 @@ func (s *ProxyServer) handleAutoConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var updated []string
+	backups := 0
 	for _, p := range targets {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		_ = os.WriteFile(p+".bak", raw, 0644)
+		_ = os.MkdirAll(filepath.Dir(p), 0755)
 		var doc map[string]interface{}
-		if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		if raw, err := os.ReadFile(p); err == nil {
+			_ = os.WriteFile(p+".bak", raw, 0644)
+			backups++
+			_ = json.Unmarshal(raw, &doc)
+		}
+		if doc == nil {
 			doc = make(map[string]interface{})
 		}
-		doc["baseURL"] = proxyV1
-		doc["openaiBaseUrl"] = proxyV1
+		delete(doc, "baseURL")
+		delete(doc, "openaiBaseUrl")
+		if strings.HasSuffix(strings.ToLower(p), "opencode.json") {
+			if _, ok := doc["$schema"]; !ok {
+				doc["$schema"] = "https://opencode.ai"
+			}
+			prov, _ := doc["provider"].(map[string]interface{})
+			if prov == nil {
+				prov = make(map[string]interface{})
+			}
+			prov["local-turtle"] = map[string]interface{}{
+				"npm":  "@ai-sdk/openai-compatible",
+				"name": "Turtle Paged Proxy",
+				"options": map[string]interface{}{
+					"baseURL": proxyV1,
+					"apiKey":  "local-turtle",
+				},
+				"models": map[string]interface{}{
+					"bonsai": map[string]interface{}{
+						"name": "Bonsai-2.5 27B (Paged 262k)",
+					},
+				},
+			}
+			doc["provider"] = prov
+			doc["model"] = "local-turtle/bonsai"
+		} else {
+			doc["openaiBaseUrl"] = proxyV1
+		}
 		out, _ := json.MarshalIndent(doc, "", "  ")
 		if os.WriteFile(p, out, 0644) == nil {
 			updated = append(updated, p)
@@ -890,9 +931,10 @@ func (s *ProxyServer) handleAutoConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"proxy_endpoint": proxyV1,
 		"updated":        updated,
-		"backups":        len(updated),
+		"backups":        backups,
 	})
 }
+
 
 func (s *ProxyServer) handleInspectTemplate(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
@@ -1365,6 +1407,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 							resp.Body.Close()
 							go s.alerts.Dispatch("on_blocked_or_loop", "Streaming Tool Loop Aborted", hint)
 							emitSSEDelta(w, flusher, model, "\n"+hint)
+							emitSSEFinish(w, flusher, model)
 							_, _ = io.WriteString(w, "data: [DONE]\n\n")
 							if flusher != nil {
 								flusher.Flush()
@@ -1487,11 +1530,20 @@ func emitSSEDelta(w http.ResponseWriter, flusher http.Flusher, model, text strin
 	}
 }
 
+func emitSSEFinish(w http.ResponseWriter, flusher http.Flusher, model string) {
+	finishChunk := fmt.Sprintf(`{"id":"chatcmpl-turtle","object":"chat.completion.chunk","created":%d,"model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, time.Now().Unix(), model)
+	_, _ = io.WriteString(w, "data: "+finishChunk+"\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
 func (s *ProxyServer) writeShortCircuitResponse(w http.ResponseWriter, parsed ChatRequest, text string) {
 	if parsed.Stream {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		emitSSEDelta(w, flusher, parsed.Model, text)
+		emitSSEFinish(w, flusher, parsed.Model)
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		if flusher != nil {
 			flusher.Flush()
@@ -1499,14 +1551,13 @@ func (s *ProxyServer) writeShortCircuitResponse(w http.ResponseWriter, parsed Ch
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"id":     "paged-proxy-local",
-		"object": "chat.completion",
-		"model":  parsed.Model,
-		"choices": []map[string]interface{}{
-			{"index": 0, "finish_reason": "stop", "message": map[string]interface{}{"role": "assistant", "content": text}},
-		},
+		"id":      "paged-proxy-local",
+		"object":  "chat.completion",
+		"model":   parsed.Model,
+		"choices": []map[string]interface{}{{"index": 0, "finish_reason": "stop", "message": map[string]interface{}{"role": "assistant", "content": text}}},
 	})
 }
+
 
 func (s *ProxyServer) forwardRaw(w http.ResponseWriter, r *http.Request, backend, apiKey string, body []byte) {
 	target, err := url.Parse(backend)

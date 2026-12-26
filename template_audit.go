@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -55,7 +60,7 @@ func AuditChatTemplate(tpl, source string) TemplateAuditReport {
 	if strings.TrimSpace(tpl) == "" {
 		report.Status = "unknown"
 		report.BadgeColor = "gray"
-		report.Warnings = append(report.Warnings, "No tokenizer.chat_template exposed by backend.")
+		report.Warnings = append(report.Warnings, "No tokenizer.chat_template exposed by backend or local GGUF cache.")
 		return report
 	}
 
@@ -136,12 +141,153 @@ func extractChatTemplateFromJSON(raw []byte) string {
 	return ""
 }
 
+func ReadChatTemplateFromGGUF(ggufPath string) (string, error) {
+	f, err := os.Open(ggufPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil || string(magic[:]) != "GGUF" {
+		return "", fmt.Errorf("not a valid GGUF file")
+	}
+	var version uint32
+	var tensorCount, kvCount uint64
+	_ = binary.Read(f, binary.LittleEndian, &version)
+	_ = binary.Read(f, binary.LittleEndian, &tensorCount)
+	_ = binary.Read(f, binary.LittleEndian, &kvCount)
+
+	readStr := func() (string, error) {
+		var n uint64
+		if err := binary.Read(f, binary.LittleEndian, &n); err != nil || n > 1<<20 {
+			return "", fmt.Errorf("invalid string length")
+		}
+		buf := make([]byte, n)
+		_, err := io.ReadFull(f, buf)
+		return string(buf), err
+	}
+
+	var skipVal func(vtype uint32) error
+	skipVal = func(vtype uint32) error {
+		switch vtype {
+		case 0, 1, 7:
+			_, err := f.Seek(1, io.SeekCurrent)
+			return err
+		case 2, 3:
+			_, err := f.Seek(2, io.SeekCurrent)
+			return err
+		case 4, 5, 6:
+			_, err := f.Seek(4, io.SeekCurrent)
+			return err
+		case 10, 11, 12:
+			_, err := f.Seek(8, io.SeekCurrent)
+			return err
+		case 8:
+			_, err := readStr()
+			return err
+		case 9:
+			var elemType uint32
+			var arrLen uint64
+			if err := binary.Read(f, binary.LittleEndian, &elemType); err != nil {
+				return err
+			}
+			if err := binary.Read(f, binary.LittleEndian, &arrLen); err != nil || arrLen > 1<<20 {
+				return fmt.Errorf("invalid array length")
+			}
+			for j := uint64(0); j < arrLen; j++ {
+				if err := skipVal(elemType); err != nil {
+					return err
+				}
+			}
+			return nil
+		default:
+			return fmt.Errorf("unknown GGUF value type %d", vtype)
+		}
+	}
+
+	for i := uint64(0); i < kvCount && i < 2048; i++ {
+		key, err := readStr()
+		if err != nil {
+			return "", err
+		}
+		var vtype uint32
+		if err := binary.Read(f, binary.LittleEndian, &vtype); err != nil {
+			return "", err
+		}
+		if key == "tokenizer.chat_template" && vtype == 8 {
+			return readStr()
+		}
+		if err := skipVal(vtype); err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("tokenizer.chat_template not found in GGUF metadata")
+}
+
+func discoverLocalGGUFTemplate(modelHints []string) (string, string) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", ""
+	}
+	roots := []string{
+		filepath.Join(home, ".lmstudio", "models"),
+		filepath.Join(home, ".cache", "lm-studio", "models"),
+	}
+	var fallbackPath string
+	var matchedPath string
+	for _, root := range roots {
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil || d == nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".gguf") {
+				return nil
+			}
+			if fallbackPath == "" {
+				fallbackPath = p
+			}
+			lowPath := strings.ToLower(filepath.ToSlash(p))
+			for _, h := range modelHints {
+				lh := strings.ToLower(strings.TrimSpace(h))
+				if lh == "" {
+					continue
+				}
+				baseHint := filepath.Base(lh)
+				if strings.Contains(lowPath, lh) || (baseHint != "" && strings.Contains(lowPath, baseHint)) {
+					matchedPath = p
+					return filepath.SkipAll
+				}
+			}
+			return nil
+		})
+		if matchedPath != "" {
+			break
+		}
+	}
+	target := matchedPath
+	if target == "" {
+		target = fallbackPath
+	}
+	if target == "" {
+		return "", ""
+	}
+	if tpl, err := ReadChatTemplateFromGGUF(target); err == nil && strings.TrimSpace(tpl) != "" {
+		return tpl, "gguf:" + filepath.Base(target)
+	}
+	return "", ""
+}
+
 func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) TemplateAuditReport {
 	base := strings.TrimRight(strings.TrimSpace(backendURL), "/")
 	if base == "" || base == "auto" {
 		return AuditChatTemplate("", "none")
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
+	var modelHints []string
 	for _, ep := range []string{"/props", "/v1/models"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+ep, nil)
 		if err != nil {
@@ -159,6 +305,23 @@ func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) Templa
 		if tpl := extractChatTemplateFromJSON(body); tpl != "" {
 			return AuditChatTemplate(tpl, ep)
 		}
+		if ep == "/v1/models" {
+			var modelsDoc struct {
+				Data []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(body, &modelsDoc) == nil {
+				for _, m := range modelsDoc.Data {
+					if m.ID != "" {
+						modelHints = append(modelHints, m.ID)
+					}
+				}
+			}
+		}
+	}
+	if tpl, src := discoverLocalGGUFTemplate(modelHints); tpl != "" {
+		return AuditChatTemplate(tpl, src)
 	}
 	return AuditChatTemplate("", "/props,/v1/models")
 }
