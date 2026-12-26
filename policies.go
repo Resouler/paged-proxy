@@ -404,7 +404,9 @@ func RepairJSONString(raw string) string {
 	if inStr {
 		sb.WriteByte('"')
 	}
-	s = trailingCommaRegex.ReplaceAllString(sb.String(), "$1")
+	s = trailingCommaRegex.ReplaceAllStringFunc(sb.String(), func(m string) string {
+		return string(m[len(m)-1])
+	})
 
 	// Balance missing closing braces/brackets.
 	var stack []byte
