@@ -339,6 +339,7 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 				}
 			}
 		}
+		st.slots = make(map[int]*streamingToolSlot)		
 	}
 	return false, ""
 }
