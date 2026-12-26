@@ -401,12 +401,44 @@ func RepairJSONString(raw string) string {
 		}
 		sb.WriteByte(ch)
 	}
+	
 	if inStr {
 		sb.WriteByte('"')
 	}
-	s = trailingCommaRegex.ReplaceAllStringFunc(sb.String(), func(m string) string {
-		return string(m[len(m)-1])
-	})
+	rawClean := sb.String()
+	var noTrail strings.Builder
+	inStr = false
+	escaped = false
+	for i := 0; i < len(rawClean); i++ {
+		ch := rawClean[i]
+		if escaped {
+			noTrail.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inStr {
+			noTrail.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inStr = !inStr
+			noTrail.WriteByte(ch)
+			continue
+		}
+		if !inStr && ch == ',' {
+			j := i + 1
+			for j < len(rawClean) && (rawClean[j] == ' ' || rawClean[j] == '\t' || rawClean[j] == '\n' || rawClean[j] == '\r') {
+				j++
+			}
+			if j < len(rawClean) && (rawClean[j] == '}' || rawClean[j] == ']') {
+				continue
+			}
+		}
+		noTrail.WriteByte(ch)
+	}
+	s = noTrail.String()
+
 
 	// Balance missing closing braces/brackets.
 	var stack []byte
