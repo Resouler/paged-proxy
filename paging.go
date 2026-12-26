@@ -1520,7 +1520,7 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 		return 0, 0, false, ""
 	}
 	ledger := pm.BuildSymbolLedger(cfg.AgentMode.WorkspaceMapMaxChars)
-	var staticSys string
+	var leadingSys []string
 	sysIdx := -1
 	for i, item := range rawMsgs {
 		m, ok := item.(map[string]interface{})
@@ -1528,11 +1528,17 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 			continue
 		}
 		if role, _ := m["role"].(string); strings.EqualFold(role, "system") {
-			sysIdx = i
-			staticSys = extractText(m["content"])
+			if sysIdx < 0 {
+				sysIdx = i
+			}
+			if txt := strings.TrimSpace(extractText(m["content"])); txt != "" {
+				leadingSys = append(leadingSys, txt)
+			}
+		} else {
 			break
 		}
 	}
+	staticSys := strings.Join(leadingSys, "\n\n")
 	if wsID == "" || wsID == "ws_default" {
 		wsID = DeriveWorkspaceID("", staticSys)
 	}
@@ -1568,6 +1574,18 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 		if m, ok := rawMsgs[sysIdx].(map[string]interface{}); ok {
 			m["content"] = sinkStr
 		}
+		// Collapse any extra leading system messages into index 0 so index 0 is the sole system message.
+		var compactedLead []interface{}
+		for i, item := range rawMsgs {
+			if m, ok := item.(map[string]interface{}); ok {
+				if r, _ := m["role"].(string); strings.EqualFold(r, "system") && i != sysIdx {
+					continue
+				}
+			}
+			compactedLead = append(compactedLead, item)
+		}
+		rawMsgs = compactedLead
+		sysIdx = 0
 	} else if sinkStr != "" {
 		rawMsgs = append([]interface{}{map[string]interface{}{"role": "system", "content": sinkStr}}, rawMsgs...)
 		sysIdx = 0
@@ -1657,12 +1675,51 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 		pm.RecordWorkspaceActivity(wsID, activeFiles, "", "")
 	}
 
+	rawMsgs = normalizeSingleLeadingSystem(rawMsgs)
 	winChars := totalPostSys(rawMsgs)
 	generic["messages"] = rawMsgs
 	pm.lastSinkChars.Store(int64(len(sinkStr)))
 	pm.lastWindowChars.Store(int64(winChars))
 	return len(sinkStr), winChars, hasRecentErr, sinkStr
 }
+
+func normalizeSingleLeadingSystem(msgs []interface{}) []interface{} {
+	var sysParts []string
+	var rest []interface{}
+	seenNonSys := false
+	for _, item := range msgs {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			rest = append(rest, item)
+			continue
+		}
+		role, _ := m["role"].(string)
+		if strings.EqualFold(role, "system") {
+			txt := strings.TrimSpace(extractText(m["content"]))
+			if !seenNonSys {
+				if txt != "" {
+					sysParts = append(sysParts, txt)
+				}
+			} else if txt != "" {
+				m["role"] = "user"
+				m["content"] = "[System Note]\n" + txt
+				rest = append(rest, m)
+			}
+			continue
+		}
+		seenNonSys = true
+		rest = append(rest, m)
+	}
+	if len(sysParts) == 0 {
+		return rest
+	}
+	lead := map[string]interface{}{
+		"role":    "system",
+		"content": strings.Join(sysParts, "\n\n"),
+	}
+	return append([]interface{}{lead}, rest...)
+}
+
 
 func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines int) (bool, string) {
 	ln := strings.ToLower(toolName)
