@@ -431,7 +431,7 @@ func RepairJSONString(raw string) string {
 			for j < len(rawClean) && (rawClean[j] == ' ' || rawClean[j] == '\t' || rawClean[j] == '\n' || rawClean[j] == '\r') {
 				j++
 			}
-			if j < len(rawClean) && (rawClean[j] == '}' || rawClean[j] == ']') {
+			if j == len(rawClean) || rawClean[j] == '}' || rawClean[j] == ']' {
 				continue
 			}
 		}
