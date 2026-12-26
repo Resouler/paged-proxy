@@ -940,10 +940,7 @@ func (s *ProxyServer) handleInspectTemplate(w http.ResponseWriter, r *http.Reque
 	cfg := s.cfgStore.Get()
 	be := strings.TrimSpace(r.URL.Query().Get("backend"))
 	if be == "" {
-		be = cfg.BackendURL
-	}
-	if be == "" || be == "auto" {
-		be = s.resolvedBackend()
+		be, _, _, _ = s.resolveRoute(cfg, "")
 	}
 	ggufPath := strings.TrimSpace(r.URL.Query().Get("gguf_path"))
 	report := FetchAndAuditBackendTemplate(r.Context(), be, ggufPath)
