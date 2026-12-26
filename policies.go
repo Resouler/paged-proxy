@@ -491,42 +491,57 @@ func ParseXMLToolCalls(content string) ([]interface{}, string) {
 		}
 		break
 	}
-	matches := xmlTagPairRegex.FindAllStringSubmatchIndex(cleaned, -1)
-	if len(matches) == 0 {
-		return nil, content
-	}
 	var calls []interface{}
 	var consumedRanges [][2]int
-	for idx, m := range matches {
-		openTag := cleaned[m[2]:m[3]]
-		inner := cleaned[m[4]:m[5]]
-		closeTag := cleaned[m[6]:m[7]]
-		if openTag != closeTag || strings.EqualFold(openTag, "think") {
+	pos := 0
+	for pos < len(cleaned) {
+		lt := strings.IndexByte(cleaned[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		startIdx := pos + lt
+		gt := strings.IndexByte(cleaned[startIdx:], '>')
+		if gt < 0 {
+			break
+		}
+		tagName := strings.TrimSpace(cleaned[startIdx+1 : startIdx+gt])
+		if tagName == "" || strings.HasPrefix(tagName, "/") || strings.ContainsAny(tagName, " \t\n\r<>") || strings.EqualFold(tagName, "think") {
+			pos = startIdx + gt + 1
 			continue
 		}
+		closeToken := "</" + tagName + ">"
+		closeRel := strings.Index(cleaned[startIdx+gt+1:], closeToken)
+		if closeRel < 0 {
+			pos = startIdx + gt + 1
+			continue
+		}
+		innerStart := startIdx + gt + 1
+		innerEnd := innerStart + closeRel
+		endIdx := innerEnd + len(closeToken)
+		inner := cleaned[innerStart:innerEnd]
+
 		subMatches := xmlTagPairRegex.FindAllStringSubmatch(inner, -1)
-		if len(subMatches) == 0 {
-			continue
-		}
 		args := make(map[string]interface{})
 		for _, sm := range subMatches {
 			if sm[1] == sm[3] {
 				args[sm[1]] = strings.TrimSpace(sm[2])
 			}
 		}
-		if len(args) == 0 {
+		if len(args) > 0 {
+			argBytes, _ := json.Marshal(args)
+			calls = append(calls, map[string]interface{}{
+				"id":   fmt.Sprintf("xml_tc_%d", len(calls)+1),
+				"type": "function",
+				"function": map[string]interface{}{
+					"name":      tagName,
+					"arguments": string(argBytes),
+				},
+			})
+			consumedRanges = append(consumedRanges, [2]int{startIdx, endIdx})
+			pos = endIdx
 			continue
 		}
-		argBytes, _ := json.Marshal(args)
-		calls = append(calls, map[string]interface{}{
-			"id":   fmt.Sprintf("xml_tc_%d", idx+1),
-			"type": "function",
-			"function": map[string]interface{}{
-				"name":      openTag,
-				"arguments": string(argBytes),
-			},
-		})
-		consumedRanges = append(consumedRanges, [2]int{m[0], m[1]})
+		pos = startIdx + gt + 1
 	}
 	if len(calls) == 0 {
 		return nil, content
@@ -544,6 +559,7 @@ func ParseXMLToolCalls(content string) ([]interface{}, string) {
 	}
 	return calls, strings.TrimSpace(rem.String())
 }
+
 
 func FormatToolCallsToXML(toolCalls []interface{}) string {
 	var sb strings.Builder
