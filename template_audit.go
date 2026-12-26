@@ -267,15 +267,19 @@ func discoverLocalGGUFTemplate(modelHints []string) (string, string) {
 				fallbackPath = p
 			}
 			lowPath := strings.ToLower(filepath.ToSlash(p))
+			lowStem := strings.TrimSuffix(strings.ToLower(d.Name()), ".gguf")
 			for _, h := range modelHints {
 				lh := strings.ToLower(strings.TrimSpace(h))
 				if lh == "" {
 					continue
 				}
 				baseHint := filepath.Base(lh)
-				if strings.Contains(lowPath, lh) || (baseHint != "" && strings.Contains(lowPath, baseHint)) {
+				if lowStem == baseHint {
 					matchedPath = p
 					return filepath.SkipAll
+				}
+				if matchedPath == "" && (strings.Contains(lowPath, lh) || (baseHint != "" && strings.Contains(lowPath, baseHint))) {
+					matchedPath = p
 				}
 			}
 			return nil
