@@ -99,24 +99,41 @@ func ApplyDynamicOutputRunway(generic map[string]interface{}, promptTokens, attW
 		attWindow = 16384
 	}
 	isFileWrite := false
-	if tools, ok := generic["tools"].([]interface{}); ok {
-		for _, t := range tools {
-			if m, ok := t.(map[string]interface{}); ok {
-				if fn, ok := m["function"].(map[string]interface{}); ok {
-					name, _ := fn["name"].(string)
-					ln := strings.ToLower(name)
-					if strings.Contains(ln, "write") || strings.Contains(ln, "replace") || strings.Contains(ln, "edit") {
-						isFileWrite = true
-						break
-					}
-				}
+	checkToolMap := func(m map[string]interface{}) {
+		if fn, ok := m["function"].(map[string]interface{}); ok {
+			name, _ := fn["name"].(string)
+			ln := strings.ToLower(name)
+			if strings.Contains(ln, "write") || strings.Contains(ln, "replace") || strings.Contains(ln, "edit") {
+				isFileWrite = true
 			}
 		}
 	}
+	switch tools := generic["tools"].(type) {
+	case []interface{}:
+		for _, t := range tools {
+			if m, ok := t.(map[string]interface{}); ok {
+				checkToolMap(m)
+			}
+		}
+	case []map[string]interface{}:
+		for _, m := range tools {
+			checkToolMap(m)
+		}
+	}
 	if !isFileWrite {
-		if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 0 {
-			if m, ok := msgs[len(msgs)-1].(map[string]interface{}); ok {
-				lp := strings.ToLower(extractText(m["content"]))
+		switch msgs := generic["messages"].(type) {
+		case []interface{}:
+			if len(msgs) > 0 {
+				if m, ok := msgs[len(msgs)-1].(map[string]interface{}); ok {
+					lp := strings.ToLower(extractText(m["content"]))
+					if strings.Contains(lp, "write_to_file") || strings.Contains(lp, "replace_in_file") || strings.Contains(lp, "write the complete file") {
+						isFileWrite = true
+					}
+				}
+			}
+		case []map[string]interface{}:
+			if len(msgs) > 0 {
+				lp := strings.ToLower(extractText(msgs[len(msgs)-1]["content"]))
 				if strings.Contains(lp, "write_to_file") || strings.Contains(lp, "replace_in_file") || strings.Contains(lp, "write the complete file") {
 					isFileWrite = true
 				}
@@ -143,6 +160,7 @@ func ApplyDynamicOutputRunway(generic map[string]interface{}, promptTokens, attW
 	}
 	return curMax
 }
+
 
 func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) int {
 	diet := cfg.V3Part2.SemanticSchemaDiet
