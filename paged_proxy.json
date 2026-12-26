@@ -1,0 +1,150 @@
+{
+  "listen": ":8080",
+  "backend": "auto",
+  "backends": [],
+  "active_profile": "bonsai-27b-8gb",
+  "virtual_pool_multiplier": 16,
+  "tool_format_bridge": "auto",
+  "max_cached_workspaces": 4,
+  "workspaces_dir": "workspaces",
+  "page_chars": 18000,
+  "overlap_chars": 1500,
+  "max_hit_pages": 4,
+  "max_pinned_chars": 3000,
+  "max_merge_chars": 16500,
+  "page_max_tokens": 1536,
+  "max_tokens": -1,
+  "disable_page_thinking": true,
+  "temperature": 0.0,
+  "timeout_seconds": 600,
+  "page_prompt_prefix": "Keep thinking brief. Output ONLY exact verbatim lines, functions, or facts from this page that answer the Question below.\nIf this page contains nothing relevant to the Question, reply with exactly: NONE",
+  "merge_prompt_prefix": "Verbatim extracts found across the document (reproduce exact code/text faithfully without omitting lines):",
+  "max_virtual_tokens": 262144,
+  "attention_window_tokens": 16384,
+  "attention_sinks_tokens": 2048,
+  "max_full_write_lines": 150,
+  "idle_prebake_seconds": 15,
+  "support_url": "https://resouler.github.io",
+  "dashboard_file": "",
+  "profiles": {
+    "bonsai-27b-8gb": {
+      "model_match_regex": "(?i)bonsai",
+      "thinking_tags": ["<think>", "</think>"],
+      "thinking_param_key": "chat_template_kwargs.thinking_budget",
+      "chars_per_token": 3.2,
+      "supports_native_slots": true,
+      "fast_path": false
+    },
+    "qwen3-coder": {
+      "model_match_regex": "(?i)qwen",
+      "thinking_tags": ["<think>", "</think>"],
+      "thinking_param_key": "chat_template_kwargs.thinking_budget",
+      "chars_per_token": 3.5,
+      "supports_native_slots": true,
+      "fast_path": false
+    },
+    "deepseek-r1-distill": {
+      "model_match_regex": "(?i)deepseek|r1",
+      "thinking_tags": ["<think>", "</think>"],
+      "thinking_param_key": "chat_template_kwargs.thinking_budget",
+      "chars_per_token": 3.5,
+      "supports_native_slots": true,
+      "fast_path": false
+    },
+    "gemma-llama-mistral": {
+      "model_match_regex": "(?i)gemma|llama|mistral|phi",
+      "thinking_tags": [],
+      "thinking_param_key": "",
+      "chars_per_token": 3.8,
+      "supports_native_slots": true,
+      "fast_path": false
+    },
+    "fast-small-model": {
+      "model_match_regex": "(?i)fast|4b|7b|8b|mini",
+      "thinking_tags": [],
+      "thinking_param_key": "",
+      "chars_per_token": 3.8,
+      "supports_native_slots": false,
+      "fast_path": true
+    }
+  },
+  "routes": [],
+  "security": {
+    "remote_2fa_enabled": false,
+    "totp_secret": "",
+    "totp_issuer": "PagedProxy",
+    "totp_account": "TurtleProxy:HomeRig",
+    "vault_unlock_ttl_minutes": 60,
+    "vault_file": "vault.enc"
+  },
+  "alerts": {
+    "enabled": false,
+    "provider": "ntfy",
+    "webhook_url": "https://ntfy.sh",
+    "topic": "paged-proxy-turtle",
+    "on_task_complete": true,
+    "on_blocked_or_loop": true,
+    "on_watchdog_restart": true,
+    "on_2fa_or_vault_access": true
+  },
+  "agent_mode": {
+    "enabled": true,
+    "expose_paged_scan_tool": true,
+    "sliding_window_char_budget": 16500,
+    "tool_output_max_chars": 4500,
+    "workspace_map_max_chars": 1200,
+    "routine_think_budget": 1536,
+    "debug_think_budget": 4096,
+    "nudge_on_loop": true,
+    "nudge_ngram_size": 8,
+    "nudge_repeat_threshold": 3,
+    "verify_cmd": "",
+    "max_self_heal_retries": 2
+  },
+  "simulacrum_oracle": {
+    "enabled": false,
+    "api_key_env": "GEMINI_API_KEY",
+    "endpoint": "https://googleapis.com",
+    "model": "gemini-4-hydrogen",
+    "daily_limit": 20,
+    "min_logic_failures": 2,
+    "quota_file": "simulacrum_quota.json",
+    "lessons_file": "LESSONS.md",
+    "max_lessons_chars": 2400,
+    "dataset_file": "rsi_dataset.jsonl"
+  },
+  "v3_part2": {
+    "pinned_page0": true,
+    "hot_ram_pages": 2,
+    "cold_disk_zstd": true,
+    "pages_dir": "pages",
+    "stats_file": "stats.json",
+    "passthrough_mode": false,
+    "server_exe": "",
+    "server_args": [],
+    "idle_vram_sleep_minutes": 15,
+    "bm25_cross_page_recall": {
+      "enabled": true,
+      "max_injected_tokens": 300,
+      "min_score": 2.5,
+      "auto_swap_on_high_match": false
+    },
+    "thinking_policy": {
+      "mode": "rule_based",
+      "low_fill_threshold": 0.75,
+      "high_fill_thinking_cap": 256,
+      "normal_thinking_budget": 2048,
+      "rotate_page_on_complex_high_fill": true
+    },
+    "semantic_schema_diet": {
+      "enabled": true,
+      "max_tools_per_turn": 6,
+      "always_keep_tools": ["read_file", "write_to_file", "replace_in_file", "execute_command", "paged_scan_file"]
+    },
+    "loop_breaker": {
+      "enabled": true,
+      "max_identical_tool_calls": 2,
+      "ngram_repeat_threshold": 4
+    }
+  }
+}

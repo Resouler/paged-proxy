@@ -1,0 +1,1550 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+//go:embed dashboard.html
+var embeddedDashboardHTML string
+
+type OracleQuota struct {
+	Date string `json:"date"`
+	Used int    `json:"used"`
+}
+
+type FIFOQueue struct {
+	mu      sync.Mutex
+	waiters []chan struct{}
+	active  bool
+	depth   atomic.Int64
+}
+
+func (q *FIFOQueue) Acquire(ctx context.Context) bool {
+	q.mu.Lock()
+	if !q.active && len(q.waiters) == 0 {
+		q.active = true
+		q.mu.Unlock()
+		return true
+	}
+	ch := make(chan struct{}, 1)
+	q.waiters = append(q.waiters, ch)
+	q.depth.Store(int64(len(q.waiters)))
+	q.mu.Unlock()
+
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		q.mu.Lock()
+		removed := false
+		for i, w := range q.waiters {
+			if w == ch {
+				q.waiters = append(q.waiters[:i], q.waiters[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		q.depth.Store(int64(len(q.waiters)))
+		q.mu.Unlock()
+		if !removed {
+			select {
+			case <-ch:
+				q.Release()
+			default:
+			}
+		}
+		return false
+	}
+}
+
+func (q *FIFOQueue) Release() {
+	q.mu.Lock()
+	if len(q.waiters) > 0 {
+		next := q.waiters[0]
+		q.waiters = q.waiters[1:]
+		q.depth.Store(int64(len(q.waiters)))
+		q.mu.Unlock()
+		next <- struct{}{}
+		return
+	}
+	q.active = false
+	q.depth.Store(0)
+	q.mu.Unlock()
+}
+
+type PhaseEvent struct {
+	Phase     string  `json:"phase"`
+	Model     string  `json:"model,omitempty"`
+	Backend   string  `json:"backend,omitempty"`
+	TokensSec float64 `json:"tokens_per_sec,omitempty"`
+	Timestamp string  `json:"timestamp"`
+}
+
+type ProxyServer struct {
+	cfgStore        *ConfigStore
+	pm              *PageManager
+	stats           *StatsStore
+	wd              *Watchdog
+	alerts          *AlertDispatcher
+	auth            *RemoteAuthManager
+	vault           *VaultManager
+	fifo            *FIFOQueue
+	backendQueuesMu sync.Mutex
+	backendQueues   map[string]*FIFOQueue
+	activeCancelMu  sync.Mutex
+	activeCancels   map[uint64]context.CancelFunc
+	nextGenID       atomic.Uint64
+	phaseMu         sync.Mutex
+	phaseSubs       map[chan PhaseEvent]struct{}
+	currentPhase    atomic.Value
+	loopBreaker     *LoopBreaker
+	gpuBusy         atomic.Bool
+	activeMode      atomic.Value
+	lastGPUActivity atomic.Int64
+	nudgeFlag       atomic.Bool
+	startTime       time.Time
+	reqMapReduce    atomic.Uint64
+	reqAgent        atomic.Uint64
+	nudgeCount      atomic.Uint64
+	oracleMu        sync.Mutex
+	xrayMu          sync.RWMutex
+	lastXRay        TurnXRay
+}
+
+func NewProxyServer(cs *ConfigStore, pm *PageManager, ss *StatsStore, wd *Watchdog) *ProxyServer {
+	alerts := NewAlertDispatcher(cs)
+	auth := NewRemoteAuthManager(cs, alerts)
+	vault := NewVaultManager(cs, auth, alerts)
+	pm.SetScrubber(vault.ScrubSecrets)
+
+	s := &ProxyServer{
+		cfgStore:      cs,
+		pm:            pm,
+		stats:         ss,
+		wd:            wd,
+		alerts:        alerts,
+		auth:          auth,
+		vault:         vault,
+		fifo:          &FIFOQueue{},
+		backendQueues: make(map[string]*FIFOQueue),
+		activeCancels: make(map[uint64]context.CancelFunc),
+		phaseSubs:     make(map[chan PhaseEvent]struct{}),
+		loopBreaker:   NewLoopBreaker(),
+		startTime:     time.Now(),
+	}
+	s.activeMode.Store("idle")
+	s.currentPhase.Store("Idle")
+	s.lastGPUActivity.Store(time.Now().UnixNano())
+	return s
+}
+
+func (s *ProxyServer) SetSecurityManagers(alerts *AlertDispatcher, auth *RemoteAuthManager, vault *VaultManager) {
+	if alerts != nil {
+		s.alerts = alerts
+	}
+	if auth != nil {
+		s.auth = auth
+	}
+	if vault != nil {
+		s.vault = vault
+		s.pm.SetScrubber(vault.ScrubSecrets)
+	}
+}
+
+func (s *ProxyServer) queueForBackend(backend string) *FIFOQueue {
+	b := strings.TrimRight(strings.TrimSpace(backend), "/")
+	s.backendQueuesMu.Lock()
+	defer s.backendQueuesMu.Unlock()
+	if q, ok := s.backendQueues[b]; ok {
+		return q
+	}
+	q := &FIFOQueue{}
+	s.backendQueues[b] = q
+	return q
+}
+
+func (s *ProxyServer) totalQueueDepth() int64 {
+	total := s.fifo.depth.Load()
+	s.backendQueuesMu.Lock()
+	for _, q := range s.backendQueues {
+		total += q.depth.Load()
+	}
+	s.backendQueuesMu.Unlock()
+	return total
+}
+
+func (s *ProxyServer) setPhase(phase, model, backend string, tokSec float64) {
+	s.currentPhase.Store(phase)
+	ev := PhaseEvent{
+		Phase:     phase,
+		Model:     model,
+		Backend:   backend,
+		TokensSec: tokSec,
+		Timestamp: time.Now().Format(time.RFC3339),
+	}
+	s.phaseMu.Lock()
+	for ch := range s.phaseSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	s.phaseMu.Unlock()
+}
+
+func (s *ProxyServer) registerActiveCancel(cancel context.CancelFunc) uint64 {
+	id := s.nextGenID.Add(1)
+	s.activeCancelMu.Lock()
+	s.activeCancels[id] = cancel
+	s.activeCancelMu.Unlock()
+	return id
+}
+
+func (s *ProxyServer) unregisterActiveCancel(id uint64) {
+	s.activeCancelMu.Lock()
+	delete(s.activeCancels, id)
+	s.activeCancelMu.Unlock()
+}
+
+func (s *ProxyServer) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleRootOrProxy)
+	mux.HandleFunc("/manifest.json", s.handleManifest)
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/stats", s.handleStatus)
+	mux.HandleFunc("/v1/status", s.handleStatus)
+	mux.HandleFunc("/v1/pages", s.handlePages)
+	mux.HandleFunc("/v1/checkpoints", s.handleCheckpoints)
+	mux.HandleFunc("/v1/config", s.handleConfig)
+	mux.HandleFunc("/v1/messages", s.handleAnthropicMessages)
+	mux.HandleFunc("/v1/sleep", s.handleSleep)
+	mux.HandleFunc("/v1/wake", s.handleWake)
+	mux.HandleFunc("/v1/abort", s.handleAbort)
+	mux.HandleFunc("/v1/events", s.handlePhaseEvents)
+	mux.HandleFunc("/v1/undo", s.handleUndo)
+	mux.HandleFunc("/v1/ask-turtle", s.handleAskTurtle)
+	mux.HandleFunc("/v1/autoconfig", s.handleAutoConfig)
+	mux.HandleFunc("/v1/inspect-template", s.handleInspectTemplate)
+	mux.HandleFunc("/v1/2fa/setup", s.auth.HandleSetup)
+	mux.HandleFunc("/v1/2fa/verify", s.auth.HandleVerify)
+	mux.HandleFunc("/v1/vault/status", s.vault.HandleVaultStatus)
+	mux.HandleFunc("/v1/vault/unlock", s.vault.HandleVaultUnlock)
+	mux.HandleFunc("/v1/vault/lock", s.vault.HandleVaultLock)
+	mux.HandleFunc("/v1/vault/secrets", s.vault.HandleVaultSecrets)
+	mux.HandleFunc("/v1/projects/import", s.vault.HandleProjectsImport)
+	mux.HandleFunc("/v1/projects/diff", s.vault.HandleProjectsDiff)
+	mux.HandleFunc("/v1/projects/push", s.vault.HandleProjectsPush)
+	mux.HandleFunc("/v1/alerts/test", s.alerts.HandleTestAlert)
+	mux.HandleFunc("/v1/debug-bundle", s.handleDebugBundle)
+	mux.HandleFunc("/nudge", s.handleNudge)
+	return mux
+}
+
+func (s *ProxyServer) StartIdlePrebaker(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cfg := s.cfgStore.Get()
+			if s.gpuBusy.Load() || s.wd.IsSleeping() {
+				continue
+			}
+			idleFor := time.Since(time.Unix(0, s.lastGPUActivity.Load()))
+			if idleFor >= time.Duration(cfg.IdlePrebakeSeconds)*time.Second {
+				s.pm.PrebakeWorkspace(cfg)
+				s.lastGPUActivity.Store(time.Now().UnixNano())
+			}
+		}
+	}
+}
+
+func (s *ProxyServer) loadOracleQuota(cfg ProxyConfig) (OracleQuota, int) {
+	today := time.Now().Format("2006-01-02")
+	q := OracleQuota{Date: today, Used: 0}
+	if data, err := os.ReadFile(cfg.SimulacrumOracle.QuotaFile); err == nil {
+		var parsed OracleQuota
+		if json.Unmarshal(data, &parsed) == nil && parsed.Date == today {
+			q = parsed
+		}
+	}
+	rem := cfg.SimulacrumOracle.DailyLimit - q.Used
+	if rem < 0 {
+		rem = 0
+	}
+	return q, rem
+}
+
+func loadLessonsText(cfg ProxyConfig) string {
+	data, err := os.ReadFile(cfg.SimulacrumOracle.LessonsFile)
+	if err != nil {
+		return ""
+	}
+	txt := strings.TrimSpace(string(data))
+	if len(txt) > cfg.SimulacrumOracle.MaxLessonsChars {
+		txt = txt[len(txt)-cfg.SimulacrumOracle.MaxLessonsChars:]
+	}
+	return txt
+}
+
+func matchRoutePattern(pattern, model string) bool {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return false
+	}
+	if p == "*" {
+		return true
+	}
+	if strings.Contains(p, "*") {
+		esc := regexp.QuoteMeta(p)
+		esc = strings.ReplaceAll(esc, `\*`, `.*`)
+		if re, err := regexp.Compile("(?i)^" + esc + "$"); err == nil {
+			return re.MatchString(model)
+		}
+	}
+	return strings.EqualFold(p, model)
+}
+
+func (s *ProxyServer) resolveRoute(cfg ProxyConfig, model string) (backend, fallback, apiKey, profName string, prof ModelProfile) {
+	backend = cfg.Backend
+	profName, prof = ResolveProfile(cfg, model)
+	for _, rt := range cfg.Routes {
+		if matchRoutePattern(rt.Pattern, model) {
+			if rt.Backend != "" {
+				backend = rt.Backend
+			}
+			fallback = rt.FallbackBackend
+			apiKey = rt.APIKey
+			if rt.Profile != "" {
+				if p, ok := cfg.Profiles[rt.Profile]; ok {
+					profName = rt.Profile
+					prof = p
+				}
+			}
+			break
+		}
+	}
+	if backend == "" || backend == "auto" {
+		if backs := cfg.ActiveBackends(); len(backs) > 0 {
+			backend = backs[0]
+		} else {
+			backend = "http://127.0.0.1:8081"
+		}
+	}
+	return strings.TrimRight(backend, "/"), strings.TrimRight(fallback, "/"), apiKey, profName, prof
+}
+
+func (s *ProxyServer) buildStatusMap() map[string]interface{} {
+	cfg := s.cfgStore.Get()
+	pages, virtToks, page0Toks := s.pm.ListPages()
+	s.oracleMu.Lock()
+	quota, rem := s.loadOracleQuota(cfg)
+	s.oracleMu.Unlock()
+
+	sinkChars := s.pm.lastSinkChars.Load()
+	winChars := s.pm.lastWindowChars.Load()
+	estAttToks := EstimateTokens(strings.Repeat("x", int(sinkChars+winChars)))
+
+	s.xrayMu.RLock()
+	xray := s.lastXRay
+	s.xrayMu.RUnlock()
+
+	return map[string]interface{}{
+		"uptime_seconds":               int(time.Since(s.startTime).Seconds()),
+		"active_mode":                  s.activeMode.Load(),
+		"live_phase":                   s.currentPhase.Load(),
+		"active_profile":               cfg.ActiveProfile,
+		"gpu_busy":                     s.gpuBusy.Load(),
+		"gpu_sleeping":                 s.wd.IsSleeping(),
+		"queue_depth":                  s.totalQueueDepth(),
+		"passthrough_mode":             cfg.V3Part2.PassthroughMode,
+		"requests_map_reduce":          s.reqMapReduce.Load(),
+		"requests_agent":               s.reqAgent.Load(),
+		"current_sink_chars":           sinkChars,
+		"current_sliding_window_chars": winChars,
+		"est_attention_tokens":         estAttToks,
+		"attention_window_tokens":      cfg.EffectiveAttentionWindowTokens(),
+		"page0_tokens":                 page0Toks,
+		"virtual_tokens_used":          virtToks,
+		"max_virtual_tokens":           cfg.EffectiveMaxVirtualTokens(),
+		"virtual_pages_count":          len(pages),
+		"workspaces":                   s.pm.ListWorkspaces(),
+		"undo_snapshots":               s.pm.ListUndoSnapshots(),
+		"tracebacks_collapsed":         s.pm.tracebacksCleaned.Load(),
+		"nudge_events_triggered":       s.nudgeCount.Load(),
+		"full_write_guards_triggered":  s.pm.fullWriteGuards.Load(),
+		"symbol_crosscheck_bounces":    s.pm.symbolBounces.Load(),
+		"prebake_cache_warmed_pages":   s.pm.prebakeCount.Load(),
+		"watchdog_restarts":            s.wd.restarts.Load(),
+		"remote_2fa_enabled":           cfg.Security.Remote2FAEnabled,
+		"vault":                        s.vault.Status(),
+		"alerts_enabled":               cfg.Alerts.Enabled,
+		"support_url":                  cfg.SupportURL,
+		"last_turn_xray":               xray,
+		"lifetime_stats":               s.stats.Get(),
+		"checkpoints":                  s.pm.ListCheckpoints(),
+		"oracle_quota": map[string]interface{}{
+			"date":      quota.Date,
+			"used":      quota.Used,
+			"limit":     cfg.SimulacrumOracle.DailyLimit,
+			"remaining": rem,
+		},
+	}
+}
+
+func (s *ProxyServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	html := embeddedDashboardHTML
+	if strings.TrimSpace(cfg.DashboardFile) != "" {
+		if disk, err := os.ReadFile(cfg.DashboardFile); err == nil {
+			html = string(disk)
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, html)
+}
+
+func (s *ProxyServer) handleManifest(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"name":             "PagedProxy Turtle Cockpit",
+		"short_name":       "TurtleProxy",
+		"start_url":        "/",
+		"display":          "standalone",
+		"background_color": "#0d1117",
+		"theme_color":      "#1f6feb",
+	})
+}
+
+func (s *ProxyServer) handleHealth(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	beHealthy := false
+	beURL, _, _, _, _ := s.resolveRoute(cfg, "")
+	if !s.wd.IsSleeping() && beURL != "" {
+		client := &http.Client{Timeout: 2 * time.Second}
+		if resp, err := client.Get(beURL + "/health"); err == nil {
+			resp.Body.Close()
+			beHealthy = resp.StatusCode < 500
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":          "ok",
+		"active_mode":     s.activeMode.Load(),
+		"live_phase":      s.currentPhase.Load(),
+		"backend_healthy": beHealthy,
+		"gpu_busy":        s.gpuBusy.Load(),
+		"gpu_sleeping":    s.wd.IsSleeping(),
+	})
+}
+
+func (s *ProxyServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.buildStatusMap())
+}
+
+func (s *ProxyServer) handlePages(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	beURL, _, _, _, _ := s.resolveRoute(cfg, "")
+	if r.Method == http.MethodPost {
+		var body struct {
+			Action string `json:"action"`
+			ID     string `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		switch body.Action {
+		case "evict":
+			ok := s.pm.EvictPage(body.ID, beURL)
+			writeJSON(w, http.StatusOK, map[string]interface{}{"evicted": ok, "id": body.ID})
+			return
+		case "restore":
+			_, tier, err := s.pm.RestorePageData(body.ID, beURL)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"restored": true, "id": body.ID, "tier": tier})
+			return
+		case "prebake":
+			s.pm.PrebakeWorkspace(cfg)
+			writeJSON(w, http.StatusOK, map[string]interface{}{"prebaked": true})
+			return
+		}
+	}
+	pages, virtToks, page0Toks := s.pm.ListPages()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"virtual_tokens_used": virtToks,
+		"max_virtual_tokens":  cfg.EffectiveMaxVirtualTokens(),
+		"page0_tokens":        page0Toks,
+		"pages":               pages,
+	})
+}
+
+func (s *ProxyServer) handleCheckpoints(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	beURL, _, _, _, _ := s.resolveRoute(cfg, "")
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"checkpoints": s.pm.ListCheckpoints()})
+		return
+	}
+	if r.Method == http.MethodPost {
+		var body struct {
+			Action string `json:"action"`
+			Name   string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(body.Name) == "" {
+			body.Name = fmt.Sprintf("ckpt_%d", time.Now().Unix())
+		}
+		if body.Action == "rewind" {
+			ck, ok := s.pm.RewindCheckpoint(body.Name, beURL)
+			if !ok {
+				http.Error(w, "checkpoint not found", http.StatusNotFound)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"rewound": true, "checkpoint": ck})
+			return
+		}
+		ck := s.pm.SaveCheckpoint(body.Name, beURL)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"saved": true, "checkpoint": ck})
+		return
+	}
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *ProxyServer) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		cfg := s.cfgStore.Get()
+		// Redact stored TOTP secret in GET responses.
+		if cfg.Security.TOTPSecret != "" {
+			cfg.Security.TOTPSecret = "[CONFIGURED]"
+		}
+		writeJSON(w, http.StatusOK, cfg)
+		return
+	}
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		cur := s.cfgStore.Get()
+		var updated ProxyConfig
+		if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if updated.Security.TOTPSecret == "[CONFIGURED]" {
+			updated.Security.TOTPSecret = cur.Security.TOTPSecret
+		}
+		if err := s.cfgStore.Save(updated); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		saved := s.cfgStore.Get()
+		if saved.Security.TOTPSecret != "" {
+			saved.Security.TOTPSecret = "[CONFIGURED]"
+		}
+		writeJSON(w, http.StatusOK, saved)
+		return
+	}
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *ProxyServer) handleSleep(w http.ResponseWriter, r *http.Request) {
+	s.wd.SleepGPU("manual_dashboard")
+	s.setPhase("Sleeping", "", "", 0)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"gpu_sleeping": true})
+}
+
+func (s *ProxyServer) handleWake(w http.ResponseWriter, r *http.Request) {
+	if err := s.wd.EnsureAwake(r.Context()); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.setPhase("Idle", "", "", 0)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"gpu_sleeping": false})
+}
+
+func (s *ProxyServer) handleAbort(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	s.activeCancelMu.Lock()
+	count := len(s.activeCancels)
+	for id, fn := range s.activeCancels {
+		fn()
+		delete(s.activeCancels, id)
+	}
+	s.activeCancelMu.Unlock()
+	s.setPhase("Aborted", "", "", 0)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"aborted": count})
+}
+
+func (s *ProxyServer) handlePhaseEvents(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	flusher, _ := w.(http.Flusher)
+
+	ch := make(chan PhaseEvent, 16)
+	s.phaseMu.Lock()
+	s.phaseSubs[ch] = struct{}{}
+	s.phaseMu.Unlock()
+	defer func() {
+		s.phaseMu.Lock()
+		delete(s.phaseSubs, ch)
+		s.phaseMu.Unlock()
+	}()
+
+	initEv := PhaseEvent{
+		Phase:     fmt.Sprint(s.currentPhase.Load()),
+		Timestamp: time.Now().Format(time.RFC3339),
+	}
+	raw, _ := json.Marshal(initEv)
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", string(raw))
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	keepAlive := time.NewTicker(15 * time.Second)
+	defer keepAlive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-ch:
+			b, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", string(b))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case <-keepAlive.C:
+			_, _ = io.WriteString(w, ": ping\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func (s *ProxyServer) handleUndo(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"snapshots": s.pm.ListUndoSnapshots()})
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		SnapshotID string `json:"snapshot_id"`
+		Confirm    bool   `json:"confirm"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	res, err := s.pm.UndoFileEdit(req.SnapshotID, req.Confirm)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// --- Ask Turtle: Two-Tier Natural-Language Config Tuner ---
+
+func deterministicAskTurtle(query string, cur ProxyConfig) (bool, string, map[string]interface{}, ProxyConfig) {
+	lq := strings.ToLower(strings.TrimSpace(query))
+	next := cur
+	diff := make(map[string]interface{})
+
+	if strings.Contains(lq, "prune") || strings.Contains(lq, "pruning") || strings.Contains(lq, "always keep") || strings.Contains(lq, "keep tool") {
+		words := strings.FieldsFunc(lq, func(r rune) bool {
+			return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '-'
+		})
+		stop := map[string]bool{"stop": true, "pruning": true, "prune": true, "keep": true, "always": true, "tool": true, "tools": true, "the": true, "my": true}
+		targetTool := ""
+		for i := len(words) - 1; i >= 0; i-- {
+			if !stop[words[i]] && len(words[i]) >= 2 {
+				targetTool = words[i]
+				break
+			}
+		}
+		if targetTool != "" {
+			next.V3Part2.SemanticSchemaDiet.AlwaysKeepTools = append(append([]string(nil), cur.V3Part2.SemanticSchemaDiet.AlwaysKeepTools...), targetTool)
+			diff["v3_part2.semantic_schema_diet.always_keep_tools"] = next.V3Part2.SemanticSchemaDiet.AlwaysKeepTools
+			return true, fmt.Sprintf("Added '%s' to always_keep_tools so Semantic Schema Diet never prunes it.", targetTool), diff, next
+		}
+	}
+
+	if strings.Contains(lq, "forget") || strings.Contains(lq, "earlier files") || strings.Contains(lq, "recall") || strings.Contains(lq, "remember") {
+		next.V3Part2.BM25CrossPageRecall.Enabled = true
+		next.V3Part2.BM25CrossPageRecall.MaxInjectedTokens = 600
+		next.V3Part2.BM25CrossPageRecall.MinScore = 1.5
+		diff["v3_part2.bm25_cross_page_recall.max_injected_tokens"] = 600
+		diff["v3_part2.bm25_cross_page_recall.min_score"] = 1.5
+		return true, "Boosted BM25 cross-page recall budget to 600 tokens and lowered min_score threshold to 1.5.", diff, next
+	}
+
+	if strings.Contains(lq, "thinking too long") || strings.Contains(lq, "think less") || strings.Contains(lq, "faster") || strings.Contains(lq, "cap thinking") {
+		next.V3Part2.ThinkingPolicy.HighFillThinkingCap = 128
+		next.V3Part2.ThinkingPolicy.NormalThinkingBudget = 1024
+		diff["v3_part2.thinking_policy.high_fill_thinking_cap"] = 128
+		diff["v3_part2.thinking_policy.normal_thinking_budget"] = 1024
+		return true, "Reduced thinking budgets (normal: 1024, high-fill cap: 128) for faster turns.", diff, next
+	}
+
+	if strings.Contains(lq, "cutting off") || strings.Contains(lq, "truncat") || strings.Contains(lq, "longer output") || strings.Contains(lq, "mid-brace") {
+		next.MaxFullWriteLines = 300
+		next.MaxTokens = -1
+		diff["max_full_write_lines"] = 300
+		diff["max_tokens"] = -1
+		return true, "Raised max_full_write_lines to 300 and set max_tokens=-1 for full-runway file outputs.", diff, next
+	}
+
+	if strings.Contains(lq, "32k") || strings.Contains(lq, "65k") || strings.Contains(lq, "bigger context") {
+		att := 32768
+		if strings.Contains(lq, "65k") || strings.Contains(lq, "64k") {
+			att = 65536
+		}
+		next.AttentionWindowTokens = att
+		next.MaxVirtualTokens = ProportionalVirtualPool(att, next.VirtualPoolMultiplier)
+		diff["attention_window_tokens"] = next.AttentionWindowTokens
+		diff["max_virtual_tokens"] = next.MaxVirtualTokens
+		return true, fmt.Sprintf("Scaled attention_window_tokens to %d and virtual pool to %d.", next.AttentionWindowTokens, next.MaxVirtualTokens), diff, next
+	}
+
+	if strings.Contains(lq, "sleep") && (strings.Contains(lq, "vram") || strings.Contains(lq, "idle") || strings.Contains(lq, "minute")) {
+		next.V3Part2.IdleVRAMSleepMinutes = 5
+		diff["v3_part2.idle_vram_sleep_minutes"] = 5
+		return true, "Set idle_vram_sleep_minutes to 5 minutes.", diff, next
+	}
+
+	return false, "", nil, cur
+}
+
+func (s *ProxyServer) handleAskTurtle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Query string `json:"query"`
+		Apply bool   `json:"apply"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	cur := s.cfgStore.Get()
+	matched, summary, diff, preview := deterministicAskTurtle(req.Query, cur)
+	tier := "tier1_deterministic"
+
+	if !matched && !s.wd.IsSleeping() {
+		beURL, _, _, _, _ := s.resolveRoute(cur, cur.ActiveProfile)
+		if beURL != "" {
+			tier = "tier2_local_model"
+			prompt := fmt.Sprintf("Return ONLY a JSON object with keys {\"summary\": string, \"max_tokens\": int, \"high_fill_thinking_cap\": int}. User request: %s", req.Query)
+			payload, _ := json.Marshal(map[string]interface{}{
+				"model":                cur.ActiveProfile,
+				"messages":             []map[string]string{{"role": "user", "content": prompt}},
+				"temperature":          0.0,
+				"max_tokens":           200,
+				"chat_template_kwargs": map[string]interface{}{"thinking_budget": 0},
+			})
+			client := &http.Client{Timeout: 8 * time.Second}
+			if resp, err := client.Post(beURL+"/v1/chat/completions", "application/json", bytes.NewReader(payload)); err == nil {
+				var cr ChatResponse
+				if json.NewDecoder(resp.Body).Decode(&cr) == nil && len(cr.Choices) > 0 {
+					repaired := RepairJSONString(cr.Choices[0].Message.Content)
+					var llmDiff map[string]interface{}
+					if json.Unmarshal([]byte(repaired), &llmDiff) == nil {
+						if sm, _ := llmDiff["summary"].(string); sm != "" {
+							summary = sm
+						} else {
+							summary = "Suggested tuning via local model."
+						}
+						diff = llmDiff
+						if capV, ok := llmDiff["high_fill_thinking_cap"].(float64); ok && capV > 0 {
+							preview.V3Part2.ThinkingPolicy.HighFillThinkingCap = int(capV)
+						}
+						matched = true
+					}
+				}
+				resp.Body.Close()
+			}
+		}
+	}
+
+	if !matched {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"matched": false,
+			"tier":    tier,
+			"summary": "No automatic rule matched that phrasing. Try e.g. 'stop pruning docker', 'forgetting earlier files', 'thinking too long', or 'cutting off code'.",
+			"diff":    map[string]interface{}{},
+		})
+		return
+	}
+
+	applied := false
+	if req.Apply {
+		if err := s.cfgStore.Save(preview); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		applied = true
+	}
+	if preview.Security.TOTPSecret != "" {
+		preview.Security.TOTPSecret = "[CONFIGURED]"
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"matched":        true,
+		"applied":        applied,
+		"tier":           tier,
+		"summary":        summary,
+		"diff":           diff,
+		"preview_config": preview,
+	})
+}
+
+func (s *ProxyServer) handleAutoConfig(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	port := strings.TrimPrefix(cfg.Listen, ":")
+	if port == "" {
+		port = "8080"
+	}
+	proxyV1 := fmt.Sprintf("http://127.0.0.1:%s/v1", port)
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".config", "opencode", "opencode.json"),
+		filepath.Join(home, ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
+		filepath.Join(home, ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "cline_mcp_settings.json"),
+	}
+
+	var found []string
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			found = append(found, p)
+		}
+	}
+
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"proxy_endpoint": proxyV1,
+			"candidates":     candidates,
+			"discovered":     found,
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Targets []string `json:"targets"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	targets := found
+	if len(req.Targets) > 0 {
+		targets = req.Targets
+	}
+
+	var updated []string
+	for _, p := range targets {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		_ = os.WriteFile(p+".bak", raw, 0644)
+		var doc map[string]interface{}
+		if json.Unmarshal(raw, &doc) != nil || doc == nil {
+			doc = make(map[string]interface{})
+		}
+		doc["baseURL"] = proxyV1
+		doc["openaiBaseUrl"] = proxyV1
+		out, _ := json.MarshalIndent(doc, "", "  ")
+		if os.WriteFile(p, out, 0644) == nil {
+			updated = append(updated, p)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"proxy_endpoint": proxyV1,
+		"updated":        updated,
+		"backups":        len(updated),
+	})
+}
+
+func (s *ProxyServer) handleInspectTemplate(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	target := strings.TrimSpace(r.URL.Query().Get("backend"))
+	if target == "" {
+		target, _, _, _, _ = s.resolveRoute(cfg, "")
+	}
+	report := FetchAndAuditBackendTemplate(r.Context(), target)
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *ProxyServer) handleDebugBundle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="paged_proxy_debug_bundle.zip"`)
+	_ = s.wd.WriteDebugBundleZip(w, s.buildStatusMap())
+}
+
+func (s *ProxyServer) handleNudge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	s.nudgeFlag.Store(true)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"nudge_armed": true})
+}
+
+func (s *ProxyServer) handleRootOrProxy(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/" && r.Method == http.MethodGet {
+		s.handleDashboard(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/chat/completions" && r.Method == http.MethodPost {
+		s.handleChatCompletions(w, r)
+		return
+	}
+	cfg := s.cfgStore.Get()
+	beURL, _, apiKey, _, _ := s.resolveRoute(cfg, "")
+	if r.URL.Path == "/v1/models" && r.Method == http.MethodGet {
+		go func() {
+			pages, _, _ := s.pm.ListPages()
+			for i := len(pages) - 1; i >= 0; i-- {
+				if pages[i].Tier == "cold_disk" {
+					_, _, _ = s.pm.RestorePageData(pages[i].ID, beURL)
+					break
+				}
+			}
+		}()
+	}
+	target, err := url.Parse(beURL)
+	if err != nil {
+		http.Error(w, "invalid backend URL", http.StatusInternalServerError)
+		return
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	if apiKey != "" {
+		origDirector := proxy.Director
+		proxy.Director = func(req *http.Request) {
+			origDirector(req)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	proxy.ServeHTTP(w, r)
+}
+
+func isMetadataShortCircuit(parsed ChatRequest) (string, bool) {
+	if len(parsed.Tools) > 0 || len(parsed.Messages) == 0 {
+		return "", false
+	}
+	last := strings.ToLower(extractText(parsed.Messages[len(parsed.Messages)-1].Content))
+	if len(last) > 600 {
+		return "", false
+	}
+	if strings.Contains(last, "3-5 word title") || strings.Contains(last, "concise title") || strings.Contains(last, "generate a title") {
+		return "Coding Session", true
+	}
+	if strings.Contains(last, "follow-up questions") && strings.Contains(last, "json") {
+		return `{"follow_ups":[]}`, true
+	}
+	return "", false
+}
+
+func injectVirtualPagedScanTool(generic map[string]interface{}) {
+	virtualTool := map[string]interface{}{
+		"type": "function",
+		"function": map[string]interface{}{
+			"name":        "paged_scan_file",
+			"description": "Scan a large file page-by-page using verbatim map-reduce extraction without overflowing the active attention window.",
+			"parameters": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"file_path": map[string]interface{}{"type": "string"},
+					"query":     map[string]interface{}{"type": "string"},
+				},
+				"required": []string{"file_path", "query"},
+			},
+		},
+	}
+	existing, _ := generic["tools"].([]interface{})
+	for _, item := range existing {
+		if m, ok := item.(map[string]interface{}); ok {
+			if fn, ok := m["function"].(map[string]interface{}); ok && fn["name"] == "paged_scan_file" {
+				return
+			}
+		}
+	}
+	generic["tools"] = append(existing, virtualTool)
+}
+
+func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	r.Body.Close()
+
+	var generic map[string]interface{}
+	var parsed ChatRequest
+	if json.Unmarshal(bodyBytes, &generic) != nil || json.Unmarshal(bodyBytes, &parsed) != nil || len(parsed.Messages) == 0 {
+		beURL, _, apiKey, _, _ := s.resolveRoute(cfg, "")
+		s.forwardRaw(w, r, beURL, apiKey, bodyBytes)
+		return
+	}
+
+	beURL, fallbackURL, apiKey, _, prof := s.resolveRoute(cfg, parsed.Model)
+
+	if cfg.V3Part2.PassthroughMode || prof.FastPath {
+		s.setPhase("FastPath", parsed.Model, beURL, 0)
+		q := s.queueForBackend(beURL)
+		if !q.Acquire(r.Context()) {
+			http.Error(w, "request cancelled while queued", http.StatusRequestTimeout)
+			return
+		}
+		defer q.Release()
+		s.forwardRawWithFallback(w, r, beURL, fallbackURL, apiKey, bodyBytes)
+		s.setPhase("Idle", parsed.Model, beURL, 0)
+		return
+	}
+
+	if reply, ok := isMetadataShortCircuit(parsed); ok {
+		s.writeShortCircuitResponse(w, parsed, reply)
+		return
+	}
+
+	if err := s.wd.EnsureAwake(r.Context()); err != nil {
+		http.Error(w, "wake failed: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
+	q := s.queueForBackend(beURL)
+	if !q.Acquire(r.Context()) {
+		http.Error(w, "request cancelled while queued", http.StatusRequestTimeout)
+		return
+	}
+
+	genCtx, genCancel := context.WithCancel(r.Context())
+	genID := s.registerActiveCancel(genCancel)
+
+	s.gpuBusy.Store(true)
+	turnStart := time.Now()
+	defer func() {
+		s.unregisterActiveCancel(genID)
+		genCancel()
+		s.gpuBusy.Store(false)
+		s.activeMode.Store("idle")
+		s.setPhase("Idle", parsed.Model, beURL, 0)
+		s.lastGPUActivity.Store(time.Now().UnixNano())
+		s.wd.TouchActivity()
+		q.Release()
+	}()
+
+	forceMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Proxy-Mode")))
+	isAgent := forceMode == "agent" || (forceMode != "map_reduce" && cfg.AgentMode.Enabled && len(parsed.Tools) > 0)
+	wsSessionID := strings.TrimSpace(r.Header.Get("X-Session-ID"))
+
+	if isAgent {
+		s.activeMode.Store("agent")
+		s.reqAgent.Add(1)
+		s.handleAgentChat(w, r.WithContext(genCtx), cfg, beURL, fallbackURL, apiKey, prof, wsSessionID, generic, parsed, turnStart)
+		return
+	}
+
+	s.activeMode.Store("map_reduce")
+	s.reqMapReduce.Add(1)
+	s.handleMapReduceChat(w, r.WithContext(genCtx), cfg, beURL, fallbackURL, apiKey, generic, parsed, turnStart)
+}
+
+func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, beURL, fallbackURL, apiKey string, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
+	s.setPhase("Prefilling", parsed.Model, beURL, 0)
+	pinnedSys := extractPinnedSystem(parsed.Messages, cfg.MaxPinnedChars)
+	effPageChars := effectivePageBudget(cfg.PageChars, len(pinnedSys))
+	if msgs, ok := generic["messages"].([]interface{}); ok {
+		attachedDocs, lastIdx := collectUserDocsAndScrub(msgs, parsed.Messages, effPageChars)
+		lastText := extractText(parsed.Messages[lastIdx].Content)
+		hasCurrentDoc := len(lastText) > effPageChars
+		question := strings.TrimSpace(lastText)
+		if hasCurrentDoc {
+			docText, parsedQ := separateDocAndQuestion(lastText, effPageChars)
+			attachedDocs = append(attachedDocs, docText)
+			question = parsedQ
+		}
+		if len(attachedDocs) > 0 && question != "" {
+			var allPages []string
+			for _, doc := range attachedDocs {
+				allPages = append(allPages, splitPages(doc, effPageChars, cfg.OverlapChars)...)
+			}
+			targetIndices := selectRelevantPages(allPages, question, cfg.MaxHitPages)
+			cfgForSweep := cfg
+			cfgForSweep.Backend = beURL
+			hits, _ := sweepPagesConcurrent(cfgForSweep, s.pm, parsed.Model, pinnedSys, allPages, targetIndices, question)
+			if len(hits) > 0 {
+				merged := cfg.MergePromptPrefix + "\n\n" + strings.Join(hits, "\n\n") + "\n\nUser Question: " + question
+				if lastMsg, ok := msgs[lastIdx].(map[string]interface{}); ok {
+					lastMsg["content"] = merged
+				}
+			} else if hasCurrentDoc {
+				if lastMsg, ok := msgs[lastIdx].(map[string]interface{}); ok {
+					lastMsg["content"] = "No exact matches were found across the document pages for: " + question
+				}
+			}
+		}
+	}
+	if _, hasMax := generic["max_tokens"]; !hasMax {
+		generic["max_tokens"] = cfg.MaxTokens
+	}
+	out, _ := json.Marshal(generic)
+	s.setPhase("Writing", parsed.Model, beURL, 0)
+	s.stats.Record(uint64(len(out)/3), 0.25, 64, time.Since(turnStart).Seconds(), 0, false, false, false)
+	s.forwardRawWithFallback(w, r, beURL, fallbackURL, apiKey, out)
+}
+
+func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, beURL, fallbackURL, apiKey string, prof ModelProfile, wsSessionID string, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
+	s.setPhase("Prefilling", parsed.Model, beURL, 0)
+	if cfg.AgentMode.ExposePagedScanTool {
+		injectVirtualPagedScanTool(generic)
+	}
+	prunedSchemaToks := ApplySemanticSchemaDiet(generic, cfg)
+
+	s.oracleMu.Lock()
+	_, rem := s.loadOracleQuota(cfg)
+	s.oracleMu.Unlock()
+	lessons := loadLessonsText(cfg)
+	pinnedSys := extractPinnedSystem(parsed.Messages, cfg.MaxPinnedChars)
+	wsID := DeriveWorkspaceID(wsSessionID, pinnedSys)
+
+	sinkChars, winChars, hasRecentErr, _ := s.pm.CompactAgentMessagesForWorkspace(wsID, generic, cfg, rem, cfg.SimulacrumOracle.DailyLimit, lessons)
+
+	lastUserPrompt := extractText(parsed.Messages[len(parsed.Messages)-1].Content)
+	recalledToks := 0
+	if match, ok := s.pm.ScoreBM25Recall(lastUserPrompt, cfg); ok {
+		recalledToks = match.Tokens
+		if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 1 {
+			recallMsg := map[string]interface{}{"role": "system", "content": match.Snippet}
+			updated := append([]interface{}{msgs[0], recallMsg}, msgs[1:]...)
+			generic["messages"] = updated
+		}
+	}
+
+	attMax := cfg.EffectiveAttentionWindowTokens()
+	sinkToks := EstimateTokensWithProfile(strings.Repeat("x", sinkChars), prof)
+	winToks := EstimateTokensWithProfile(strings.Repeat("x", winChars), prof)
+	promptToks := sinkToks + winToks + recalledToks
+	fillRatio := float64(promptToks) / float64(attMax)
+
+	thinkBudget, rotated, policyRule := ApplyThinkingAndRotationPolicy(generic, fillRatio, isComplexPrompt(lastUserPrompt), hasRecentErr, cfg, s.pm)
+	ApplyDynamicOutputRunway(generic, promptToks, attMax)
+
+	s.xrayMu.Lock()
+	s.lastXRay = TurnXRay{
+		PinnedPrefixTokens:    sinkToks,
+		RecalledContextTokens: recalledToks,
+		ActiveChatTokens:      winToks,
+		PrunedSchemaTokens:    prunedSchemaToks,
+		ThinkingCapApplied:    thinkBudget,
+		FillRatio:             fillRatio,
+		RotatedPage:           rotated,
+		PolicyRule:            policyRule,
+	}
+	s.xrayMu.Unlock()
+
+	if prof.ThinkingParamKey == "" || strings.HasPrefix(prof.ThinkingParamKey, "chat_template_kwargs") {
+		kwargs, _ := generic["chat_template_kwargs"].(map[string]interface{})
+		if kwargs == nil {
+			kwargs = make(map[string]interface{})
+		}
+		if _, exists := kwargs["thinking_budget"]; !exists {
+			kwargs["thinking_budget"] = thinkBudget
+		}
+		generic["chat_template_kwargs"] = kwargs
+	}
+	if _, hasMax := generic["max_tokens"]; !hasMax {
+		generic["max_tokens"] = cfg.MaxTokens
+	}
+
+	if parsed.Stream {
+		broke := s.streamAgentWithNudge(w, r.Context(), cfg, beURL, apiKey, generic, parsed.Model)
+		s.stats.Record(uint64(promptToks), 0.24, 64, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, broke)
+		if len(parsed.Messages) >= 6 && !broke {
+			go s.alerts.Dispatch("on_task_complete", "Agent Run Complete", fmt.Sprintf("Model %s finished multi-turn task in %.1fs", parsed.Model, time.Since(turnStart).Seconds()))
+		}
+		return
+	}
+
+	_, hasJSONFmt := generic["response_format"]
+	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
+	for round := 0; round < 3; round++ {
+		payload, _ := json.Marshal(generic)
+		req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, beURL+"/v1/chat/completions", bytes.NewReader(payload))
+		if reqErr != nil {
+			http.Error(w, reqErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := client.Do(req)
+		if (err != nil || resp.StatusCode >= 500) && fallbackURL != "" {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			req2, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, fallbackURL+"/v1/chat/completions", bytes.NewReader(payload))
+			if req2 != nil {
+				req2.Header.Set("Content-Type", "application/json")
+				resp, err = client.Do(req2)
+			}
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		rawResp, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusOK {
+			rawResp = ApplyOutgoingToolBridgeAndRepair(rawResp, cfg.ToolFormatBridge, hasJSONFmt)
+		}
+
+		var cr ChatResponse
+		if resp.StatusCode == http.StatusOK && json.Unmarshal(rawResp, &cr) == nil && len(cr.Choices) > 0 && len(cr.Choices[0].Message.ToolCalls) > 0 {
+			tcMap, _ := cr.Choices[0].Message.ToolCalls[0].(map[string]interface{})
+			fn, _ := tcMap["function"].(map[string]interface{})
+			tName, _ := fn["name"].(string)
+			tArgs, _ := fn["arguments"].(string)
+			tcID, _ := tcMap["id"].(string)
+
+			if tName == "paged_scan_file" {
+				cfgScan := cfg
+				cfgScan.Backend = beURL
+				scanOut := s.pm.RunPagedScanTool(cfgScan, parsed.Model, pinnedSys, tArgs)
+				msgs, _ := generic["messages"].([]interface{})
+				msgs = append(msgs,
+					map[string]interface{}{"role": "assistant", "content": cr.Choices[0].Message.Content, "tool_calls": cr.Choices[0].Message.ToolCalls},
+					map[string]interface{}{"role": "tool", "tool_call_id": tcID, "name": tName, "content": scanOut},
+				)
+				generic["messages"] = msgs
+				continue
+			}
+			if cfg.V3Part2.LoopBreaker.Enabled {
+				if tripped, msg := s.loopBreaker.RecordAndCheckToolCall(tName, tArgs, cfg.V3Part2.LoopBreaker.MaxIdenticalToolCalls); tripped {
+					go s.alerts.Dispatch("on_blocked_or_loop", "Tool Loop Breaker Tripped", msg)
+					s.stats.Record(uint64(sinkToks+winToks), 0.24, 16, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, true)
+					s.writeShortCircuitResponse(w, parsed, msg)
+					return
+				}
+			}
+			if blocked, reason := s.pm.CheckFullWriteGuard(tName, tArgs, cfg.MaxFullWriteLines); blocked {
+				s.writeShortCircuitResponse(w, parsed, reason)
+				return
+			}
+			if bounce, hint := s.pm.CheckSymbolCrossCheck(tName, tArgs); bounce {
+				s.writeShortCircuitResponse(w, parsed, hint)
+				return
+			}
+		}
+
+		s.setPhase("Writing", parsed.Model, beURL, 0)
+		s.stats.Record(uint64(promptToks), 0.24, 64, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, false)
+		for k, vv := range resp.Header {
+			if strings.EqualFold(k, "Content-Length") {
+				continue
+			}
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(rawResp)
+		return
+	}
+}
+
+func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Context, cfg ProxyConfig, beURL, apiKey string, generic map[string]interface{}, model string) bool {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	flusher, _ := w.(http.Flusher)
+
+	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
+	pivotCue := "\nWait—step back and check a completely different assumption before continuing:\n"
+	accumulated := ""
+	var thinkWords []string
+	nudged := false
+	streamToolTracker := NewStreamingToolLoopTracker()
+	chunkCount := 0
+	streamStart := time.Now()
+
+	for pass := 0; pass < 3; pass++ {
+		if ctx.Err() != nil {
+			return nudged
+		}
+		if pass > 0 {
+			msgs, _ := generic["messages"].([]interface{})
+			generic["messages"] = append(msgs, map[string]interface{}{"role": "assistant", "content": accumulated + pivotCue})
+			generic["temperature"] = 0.85
+			accumulated += pivotCue
+			thinkWords = nil
+			emitSSEDelta(w, flusher, model, pivotCue)
+		}
+
+		payload, _ := json.Marshal(generic)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, beURL+"/v1/chat/completions", bytes.NewReader(payload))
+		if reqErr != nil {
+			break
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() == nil {
+				emitSSEDelta(w, flusher, model, fmt.Sprintf("\n[paged-proxy stream error: %v]", err))
+			}
+			break
+		}
+
+		reader := bufio.NewReader(resp.Body)
+		needNudge := false
+		inThink := false
+		for {
+			if ctx.Err() != nil {
+				resp.Body.Close()
+				return nudged
+			}
+			line, rErr := reader.ReadString('\n')
+			if len(line) > 0 {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "data: [DONE]" {
+					resp.Body.Close()
+					_, _ = io.WriteString(w, "data: [DONE]\n\n")
+					if flusher != nil {
+						flusher.Flush()
+					}
+					return nudged
+				}
+				if strings.HasPrefix(trimmed, "data: ") {
+					chunkStr := strings.TrimPrefix(trimmed, "data: ")
+					chunkCount++
+					elapsed := time.Since(streamStart).Seconds()
+					tps := 0.0
+					if elapsed > 0.05 {
+						tps = float64(chunkCount) / elapsed
+					}
+
+					// Streaming delta.tool_calls loop breaker.
+					if cfg.V3Part2.LoopBreaker.Enabled {
+						if tripped, hint := streamToolTracker.IngestChunk(chunkStr, s.loopBreaker, cfg.V3Part2.LoopBreaker.MaxIdenticalToolCalls); tripped {
+							resp.Body.Close()
+							go s.alerts.Dispatch("on_blocked_or_loop", "Streaming Tool Loop Aborted", hint)
+							emitSSEDelta(w, flusher, model, "\n"+hint)
+							_, _ = io.WriteString(w, "data: [DONE]\n\n")
+							if flusher != nil {
+								flusher.Flush()
+							}
+							return true
+						}
+					}
+
+					deltaTxt, isReason := extractSSEDelta(chunkStr)
+					if strings.Contains(deltaTxt, "<think>") {
+						inThink = true
+						s.setPhase("Thinking", model, beURL, tps)
+					} else if strings.Contains(deltaTxt, "</think>") {
+						inThink = false
+						s.pm.SpeculativeReadAheadFromThink(accumulated)
+						s.setPhase("Writing", model, beURL, tps)
+					} else if inThink || isReason {
+						if chunkCount%8 == 1 {
+							s.setPhase("Thinking", model, beURL, tps)
+						}
+					} else if deltaTxt != "" && chunkCount%8 == 1 {
+						s.setPhase("Writing", model, beURL, tps)
+					}
+
+					if deltaTxt != "" {
+						accumulated += deltaTxt
+					}
+					if (inThink || isReason) && cfg.AgentMode.NudgeOnLoop && pass < 2 {
+						for _, tok := range strings.Fields(deltaTxt) {
+							thinkWords = append(thinkWords, strings.ToLower(tok))
+						}
+						if len(thinkWords) > 256 {
+							thinkWords = thinkWords[len(thinkWords)-256:]
+						}
+						thresh := cfg.AgentMode.NudgeRepeatThreshold
+						if cfg.V3Part2.LoopBreaker.Enabled && cfg.V3Part2.LoopBreaker.NgramRepeatThreshold > 0 && cfg.V3Part2.LoopBreaker.NgramRepeatThreshold < thresh {
+							thresh = cfg.V3Part2.LoopBreaker.NgramRepeatThreshold
+						}
+						looped := detectNgramLoop(thinkWords, cfg.AgentMode.NudgeNgramSize, thresh)
+						if (looped || s.nudgeFlag.Swap(false)) && (strings.Contains(deltaTxt, "\n") || strings.Contains(deltaTxt, ".")) {
+							_, _ = io.WriteString(w, line+"\n")
+							if flusher != nil {
+								flusher.Flush()
+							}
+							needNudge = true
+							break
+						}
+					}
+					_, _ = io.WriteString(w, line+"\n")
+					if flusher != nil {
+						flusher.Flush()
+					}
+				} else if trimmed != "" {
+					_, _ = io.WriteString(w, line)
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		resp.Body.Close()
+		if !needNudge {
+			break
+		}
+		nudged = true
+		s.nudgeCount.Add(1)
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return nudged
+}
+
+func extractSSEDelta(jsonChunk string) (string, bool) {
+	var m struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(jsonChunk), &m) != nil || len(m.Choices) == 0 {
+		return "", false
+	}
+	if m.Choices[0].Delta.ReasoningContent != "" {
+		return m.Choices[0].Delta.ReasoningContent, true
+	}
+	return m.Choices[0].Delta.Content, false
+}
+
+func detectNgramLoop(words []string, n, threshold int) bool {
+	if n <= 1 || len(words) < n*threshold {
+		return false
+	}
+	counts := make(map[string]int)
+	for i := 0; i <= len(words)-n; i++ {
+		key := strings.Join(words[i:i+n], " ")
+		counts[key]++
+		if counts[key] >= threshold {
+			return true
+		}
+	}
+	return false
+}
+
+func emitSSEDelta(w http.ResponseWriter, flusher http.Flusher, model, text string) {
+	chunk := map[string]interface{}{
+		"object": "chat.completion.chunk",
+		"model":  model,
+		"choices": []map[string]interface{}{
+			{"index": 0, "delta": map[string]interface{}{"content": text}},
+		},
+	}
+	raw, _ := json.Marshal(chunk)
+	_, _ = io.WriteString(w, "data: "+string(raw)+"\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func (s *ProxyServer) writeShortCircuitResponse(w http.ResponseWriter, parsed ChatRequest, text string) {
+	if parsed.Stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		emitSSEDelta(w, flusher, parsed.Model, text)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"id":     "paged-proxy-local",
+		"object": "chat.completion",
+		"model":  parsed.Model,
+		"choices": []map[string]interface{}{
+			{"index": 0, "finish_reason": "stop", "message": map[string]interface{}{"role": "assistant", "content": text}},
+		},
+	})
+}
+
+func (s *ProxyServer) forwardRaw(w http.ResponseWriter, r *http.Request, backend, apiKey string, body []byte) {
+	target, err := url.Parse(backend)
+	if err != nil {
+		http.Error(w, "invalid backend URL", http.StatusInternalServerError)
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	if apiKey != "" {
+		orig := proxy.Director
+		proxy.Director = func(req *http.Request) {
+			orig(req)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	proxy.ServeHTTP(w, r)
+}
+
+func (s *ProxyServer) forwardRawWithFallback(w http.ResponseWriter, r *http.Request, primary, fallback, apiKey string, body []byte) {
+	if fallback == "" {
+		s.forwardRaw(w, r, primary, apiKey, body)
+		return
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	if resp, err := client.Get(primary + "/health"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode < 500 {
+			s.forwardRaw(w, r, primary, apiKey, body)
+			return
+		}
+	}
+	s.forwardRaw(w, r, fallback, apiKey, body)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}

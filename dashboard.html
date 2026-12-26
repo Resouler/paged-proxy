@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="theme-color" content="#1f6feb" />
+<link rel="manifest" href="/manifest.json" />
+<title>paged_proxy v3.1 — Universal Lego Block Cockpit</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --card2:#090c10; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --good:#3fb950; --warn:#d29922; --bad:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--bg); color:var(--fg); padding:16px; }
+  .wrap { max-width:1220px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:12px; gap:10px; flex-wrap:wrap; }
+  h1 { font-size:17px; margin:0; }
+  h2 { font-size:14px; margin:0 0 10px 0; color:var(--fg); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .pill { padding:4px 10px; border-radius:999px; font-size:11px; border:1px solid var(--border); background:var(--card); }
+  .pill.busy { border-color:var(--warn); color:var(--warn); }
+  .pill.idle { border-color:var(--good); color:var(--good); }
+  .pill.bad { border-color:var(--bad); color:var(--bad); }
+  .quickbar { display:flex; gap:8px; flex-wrap:wrap; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:12px; position:sticky; top:8px; z-index:20; }
+  .quickbar button { flex:1 1 140px; min-height:38px; font-weight:600; }
+  .tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:8px; }
+  .tab-btn { background:var(--card); color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:8px 14px; cursor:pointer; font-family:inherit; font-size:12px; }
+  .tab-btn.active { background:#1f6feb; color:#fff; border-color:#388bfd; font-weight:700; }
+  .tab-panel { display:none; }
+  .tab-panel.active { display:block; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; margin-bottom:14px; }
+  .grid-2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:12px; margin-bottom:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:14px; }
+  .label { font-size:11px; color:var(--muted); text-transform:uppercase; margin-bottom:6px; letter-spacing:0.4px; }
+  .val { font-size:19px; font-weight:700; }
+  .sub { font-size:11px; color:var(--muted); margin-top:6px; line-height:1.45; }
+  .bar-bg { height:10px; background:var(--card2); border-radius:5px; overflow:hidden; margin-top:8px; border:1px solid var(--border); display:flex; }
+  .bar-fill { height:100%; background:var(--accent); transition:width .3s ease; }
+  .bar-fill.pin { background:#8957e5; }
+  .bar-fill.hot { background:#3fb950; }
+  .bar-fill.cold { background:#58a6ff; }
+  .bar-fill.warn { background:var(--warn); }
+  button { background:#21262d; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:7px 12px; cursor:pointer; font-family:inherit; font-size:12px; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:#1f6feb; border-color:#388bfd; color:#fff; }
+  button.good { background:#238636; border-color:#2ea043; color:#fff; }
+  button.danger { border-color:var(--bad); color:#ffa198; }
+  input, select { background:var(--card2); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:7px 10px; font-family:inherit; font-size:12px; }
+  textarea { width:100%; min-height:190px; background:var(--card2); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:10px; font-family:inherit; font-size:12px; }
+  pre { background:var(--card2); border:1px solid var(--border); border-radius:6px; padding:10px; overflow:auto; max-height:240px; font-size:11px; white-space:pre-wrap; word-break:break-word; }
+  code { background:var(--card2); border:1px solid var(--border); border-radius:4px; padding:1px 5px; font-size:11px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { text-align:left; padding:7px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .badge { display:inline-block; padding:3px 8px; border-radius:999px; font-size:11px; font-weight:700; }
+  .badge.green { background:rgba(63,185,80,.15); color:var(--good); border:1px solid var(--good); }
+  .badge.amber { background:rgba(210,153,34,.15); color:var(--warn); border:1px solid var(--warn); }
+  .badge.gray { background:rgba(139,148,158,.15); color:var(--muted); border:1px solid var(--border); }
+  .modal-backdrop { display:none; position:fixed; inset:0; background:rgba(0,0,0,.72); z-index:50; align-items:center; justify-content:center; padding:16px; }
+  .modal-backdrop.open { display:flex; }
+  .modal { background:var(--card); border:1px solid var(--border); border-radius:10px; max-width:460px; width:100%; padding:18px; }
+  footer { margin-top:22px; padding-top:12px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; color:var(--muted); font-size:12px; flex-wrap:wrap; gap:10px; }
+  a { color:var(--accent); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>🐢 paged_proxy v3.1 — Universal Lego Block Cockpit</h1>
+      <div class="sub" id="profileSub">Active Profile: bonsai-27b-8gb · 16K VRAM -&gt; 262K Paged Context</div>
+    </div>
+    <div class="row">
+      <span id="phasePill" class="pill idle">Phase: Idle</span>
+      <span id="modePill" class="pill idle">mode: idle</span>
+      <span id="gpuPill" class="pill idle">GPU: IDLE</span>
+      <span id="qPill" class="pill">Queue: 0</span>
+    </div>
+  </header>
+
+  <!-- Mobile PWA Thumb-Friendly Quick-Control Bar -->
+  <div class="quickbar">
+    <button class="good" onclick="wakeGPU()">Wake GPU</button>
+    <button class="danger" id="sleepBtn" onclick="sleepGPU()">Sleep GPU</button>
+    <button class="danger" onclick="abortGeneration()">Abort Active Generation</button>
+    <button class="primary" onclick="jumpAskTurtle()">Ask Turtle 🐢</button>
+    <span id="toast" style="font-size:12px;color:var(--warn);align-self:center;flex:1 1 180px;"></span>
+  </div>
+
+  <!-- 4 Clean Navigation Tabs -->
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="tab1" onclick="switchTab('tab1')">1. Live Monitor</button>
+    <button class="tab-btn" data-tab="tab2" onclick="switchTab('tab2')">2. Settings &amp; Tuning</button>
+    <button class="tab-btn" data-tab="tab3" onclick="switchTab('tab3')">3. Profiles, Security &amp; Guide</button>
+    <button class="tab-btn" data-tab="tab4" onclick="switchTab('tab4')">4. Projects &amp; Vault</button>
+  </div>
+
+  <!-- TAB 1: LIVE MONITOR -->
+  <div id="tab1" class="tab-panel active">
+    <div class="row" style="margin-bottom:12px;">
+      <button class="primary" onclick="triggerNudge()">[L] Nudge &lt;think&gt; Loop</button>
+      <button onclick="saveCheckpoint()">Save Checkpoint</button>
+      <button onclick="rewindLatest()">Rewind Checkpoint (0.24s)</button>
+      <button onclick="prebake()">Pre-bake Workspace</button>
+      <button onclick="requestUndoModal()">Undo Last File Edit</button>
+      <button onclick="window.location='/v1/debug-bundle'">Download Debug Bundle (.zip)</button>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">Active VRAM Context Window</div>
+        <div class="val" id="attVal">0 / 16384 tok (0%)</div>
+        <div class="bar-bg"><div id="attBar" class="bar-fill" style="width:0%"></div></div>
+        <div class="sub" id="attSub">Page 0: 0 tok | Sinks: 0c | Window: 0c</div>
+      </div>
+      <div class="card">
+        <div class="label">262K+ Virtual Paged Context</div>
+        <div class="val" id="virtVal">0 / 262144 tok</div>
+        <div class="bar-bg">
+          <div id="mapPin" class="bar-fill pin" style="width:0%"></div>
+          <div id="mapHot" class="bar-fill hot" style="width:0%"></div>
+          <div id="mapCold" class="bar-fill cold" style="width:0%"></div>
+        </div>
+        <div class="sub" id="virtSub">Pinned | Hot RAM | Cold Gzip Disk</div>
+      </div>
+      <div class="card">
+        <div class="label">Turn X-Ray &amp; Speedometer</div>
+        <div class="val" id="xrayRule">idle</div>
+        <div class="sub" id="xraySub">Pinned: 0 | Recalled: 0 | Chat: 0 | Pruned MCP: 0 | ThinkCap: 0</div>
+        <div class="sub" id="speedSub">SSE Speedometer: Idle (0.0 tok/s)</div>
+      </div>
+      <div class="card">
+        <div class="label">Lifetime Savings &amp; Hygiene</div>
+        <div class="val" id="lifeVal">0 tok served</div>
+        <div class="sub" id="lifeSub">Prefill Saved: 0.0s | Avg: 0.0 tok/s | Nudges: 0 | Tracebacks Cleaned: 0</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="label">Multi-Workspace Page 0 Isolation</div>
+        <table>
+          <thead><tr><th>Workspace ID</th><th>Page 0 Hash</th><th>Tokens</th><th>Latest Page</th></tr></thead>
+          <tbody id="wsBody"><tr><td colspan="4" style="color:var(--muted)">No workspaces initialized yet.</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <div class="label">Checkpoints &amp; Pre-Edit Undo Snapshots</div>
+        <div class="sub" id="ckptList">Checkpoints: none</div>
+        <div class="sub" id="undoList" style="margin-top:8px;">Undo Snapshots: none</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Virtual KV Pages (Pinned / Hot RAM / Cold Gzip Disk)</div>
+      <table>
+        <thead><tr><th>ID</th><th>Workspace</th><th>Label</th><th>Tier</th><th>Est Tok</th><th>Hits</th><th>Action</th></tr></thead>
+        <tbody id="pagesBody"><tr><td colspan="7" style="color:var(--muted)">No virtual pages tracked yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- TAB 2: SETTINGS & TUNING -->
+  <div id="tab2" class="tab-panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>🐢 Ask Turtle — Natural-Language Config Tuner</h2>
+        <div class="sub" style="margin-bottom:10px;">Describe a behavior issue in plain English (e.g. <code>stop pruning docker</code>, <code>forgetting earlier files</code>, <code>thinking too long</code>, <code>cutting off code</code>). Preview the diff before applying.</div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="turtleQuery" type="text" style="flex:1;" placeholder="e.g. stop pruning docker or forgetting earlier files..." />
+          <button class="primary" onclick="askTurtle(false)">Preview Diff</button>
+        </div>
+        <div id="turtlePreview" style="display:none;">
+          <div class="sub" id="turtleSummary" style="color:var(--good);margin-bottom:6px;"></div>
+          <pre id="turtleDiffBox"></pre>
+          <button class="good" onclick="askTurtle(true)">Confirm &amp; Save</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>📱 Mobile Push Alerts &amp; Vault TTL</h2>
+        <div class="row" style="margin-bottom:8px;">
+          <label class="sub" style="margin:0;">Provider:
+            <select id="alertProvider">
+              <option value="ntfy">ntfy.sh</option>
+              <option value="discord">Discord Webhook</option>
+              <option value="telegram">Telegram Bot</option>
+            </select>
+          </label>
+          <label class="sub" style="margin:0;"><input id="alertEnabled" type="checkbox" /> Enabled</label>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="alertURL" type="text" style="flex:1;" placeholder="Webhook URL (e.g. https://ntfy.sh)" />
+          <input id="alertTopic" type="text" style="width:180px;" placeholder="Topic / Chat ID" />
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <label class="sub" style="margin:0;">Vault Unlock TTL (min, &gt;=5 floor):
+            <input id="vaultTTLInput" type="number" min="5" style="width:80px;" value="60" />
+          </label>
+          <button onclick="applyQuickTuning()">Apply Alert &amp; TTL Settings</button>
+          <button class="primary" onclick="sendTestAlert()">Send Test Alert</button>
+        </div>
+        <div class="sub" id="alertResult"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <div class="label" style="margin:0;">Live Single-Source-of-Truth JSON (paged_proxy.json)</div>
+        <div class="row">
+          <button onclick="loadConfig()">Reload from Disk</button>
+          <button class="primary" onclick="saveConfig()">Save Config to paged_proxy.json</button>
+        </div>
+      </div>
+      <textarea id="cfgBox" spellcheck="false" style="min-height:300px;"></textarea>
+    </div>
+  </div>
+
+  <!-- TAB 3: PROFILES, SECURITY & GUIDE -->
+  <div id="tab3" class="tab-panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>🧩 Model Profiles &amp; Multi-Model Routes</h2>
+        <div class="sub" style="margin-bottom:8px;">Clone a built-in profile or edit routes directly in Tab 2 JSON.</div>
+        <table>
+          <thead><tr><th>Profile</th><th>Regex</th><th>Chars/Tok</th><th>FastPath</th><th>Action</th></tr></thead>
+          <tbody id="profilesBody"></tbody>
+        </table>
+        <div class="label" style="margin-top:12px;">Configured Routes</div>
+        <table>
+          <thead><tr><th>Pattern</th><th>Backend</th><th>Profile</th><th>Fallback</th></tr></thead>
+          <tbody id="routesBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>🛡️ GGUF Chat-Template Security Auditor</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <button class="primary" onclick="inspectTemplate()">Scan Active Backend Template</button>
+          <span id="tplBadge" class="badge gray">Not scanned</span>
+          <span id="tplDialect" class="sub" style="margin:0;"></span>
+        </div>
+        <ul id="tplWarnings" style="font-size:12px;color:var(--warn);margin:6px 0;padding-left:18px;"></ul>
+        <details>
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted);">Raw Jinja2 chat_template viewer</summary>
+          <pre id="tplRaw">Click "Scan Active Backend Template" to fetch /props or /v1/models.</pre>
+        </details>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>🔐 Remote TOTP 2FA &amp; 3-Minute Tailscale Guide</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <button class="primary" onclick="setup2FA(false)">Generate / View 2FA QR</button>
+          <button onclick="setup2FA(true)">Rotate 2FA Secret</button>
+          <span id="twofaState" class="pill">2FA: disabled</span>
+        </div>
+        <div class="row" style="align-items:flex-start;">
+          <div id="qrBox" style="background:#fff;padding:6px;border-radius:6px;display:none;"></div>
+          <div style="flex:1;min-width:200px;">
+            <div class="sub">Manual Secret: <code id="totpSecretText">-</code></div>
+            <div class="row" style="margin-top:8px;">
+              <input id="totpVerifyCode" type="text" maxlength="6" placeholder="6-digit code" style="width:130px;" />
+              <button class="good" onclick="verifyAndEnable2FA()">Verify &amp; Enable Remote Gate</button>
+            </div>
+            <div class="sub" style="margin-top:10px;">
+              <strong>3-Minute Tailscale + Authenticator Setup:</strong><br/>
+              1. Install Tailscale on your GPU rig and phone.<br/>
+              2. Scan the QR code above in Google Authenticator / Authy.<br/>
+              3. Verify one 6-digit code to enable the non-localhost lock screen.<br/>
+              4. Open <code>http://&lt;rig-tailscale-ip&gt;:8080</code> on your phone and tap "Add to Home Screen".
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>⚡ 1-Click Agent Auto-Config &amp; VRAM Sizing</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <button onclick="scanAutoConfig()">Scan Local Agents</button>
+          <button class="primary" onclick="applyAutoConfig()">Wire Discovered Agents (.bak Backup)</button>
+        </div>
+        <pre id="autoCfgOut">Click "Scan Local Agents" to check OpenCode, Cline, and Roo Code configs.</pre>
+        <div class="label" style="margin-top:10px;">Recommended VRAM &amp; Proportional Context Sizing</div>
+        <table>
+          <thead><tr><th>GPU VRAM</th><th>Active n_ctx</th><th>Virtual Pool (x16)</th><th>Model Tier</th></tr></thead>
+          <tbody>
+            <tr><td>8 GB (e.g. P104/3060)</td><td>16,384</td><td>262,144</td><td>Bonsai-2.5-27B Q2/Ternary</td></tr>
+            <tr><td>16 GB (e.g. 4060Ti/4080)</td><td>32,768</td><td>524,288</td><td>Qwen3-Coder / DeepSeek 32B</td></tr>
+            <tr><td>24 GB+ (e.g. 3090/4090)</td><td>65,536</td><td>1,048,576+</td><td>Full Precision + Multi-Model</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 4: PROJECTS & SECRET VAULT -->
+  <div id="tab4" class="tab-panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>📦 Git Repo Sandbox (Isolated Branch: turtle-agent-work)</h2>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="repoURLInput" type="text" style="flex:1;" placeholder="https://github.com/user/repo.git" />
+          <label class="sub" style="margin:0;"><input id="repoForkChk" type="checkbox" /> Fork via gh</label>
+          <button class="primary" onclick="importRepo()">Clone / Import</button>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="repoSelect" style="flex:1;" onchange="refreshRepoDiff()"></select>
+          <button onclick="refreshRepoDiff()">View Diff &amp; Scan Secrets</button>
+          <button class="danger" onclick="resetRepo()">Reset Branch</button>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="commitMsgInput" type="text" style="flex:1;" placeholder="Commit message..." />
+          <button class="good" onclick="commitAndPush(false)">Commit Locally</button>
+          <button class="primary" onclick="commitAndPush(true)">Commit &amp; Push</button>
+        </div>
+        <div class="sub" id="repoStatusSub">Active Branch: -</div>
+        <pre id="repoDiffOut">Import or select a repository to inspect status, diff, and secret scan findings.</pre>
+      </div>
+
+      <div class="card">
+        <h2>🔒 Timed 2FA-Locked AES-256-GCM Secret Vault</h2>
+        <div class="sub" id="vaultStatusSub" style="margin-bottom:8px;">Status: checking...</div>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="vaultUnlockCode" type="text" maxlength="6" placeholder="6-digit TOTP code" style="width:150px;" />
+          <button class="primary" onclick="unlockVault()">Unlock Vault</button>
+          <button class="danger" onclick="lockVault()">Lock Now</button>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="secretNameInput" type="text" placeholder="SECRET_NAME" style="width:160px;" />
+          <input id="secretValInput" type="password" placeholder="Secret value..." style="flex:1;" />
+          <button class="good" onclick="saveVaultSecret()">Save Secret</button>
+        </div>
+        <table>
+          <thead><tr><th>Key</th><th>Masked Preview</th><th>Action</th></tr></thead>
+          <tbody id="vaultBody"><tr><td colspan="3" style="color:var(--muted)">Vault locked or empty.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    <span>MASTERMIND v10 · Universal Lego Block v3.1 · Zero External Go Dependencies</span>
+    <a id="supportLink" href="https://resouler.github.io" target="_blank" rel="noopener noreferrer">Turtle Me a Coffee 🐢☕</a>
+  </footer>
+</div>
+
+<!-- 2-Step Confirmed Undo Modal -->
+<div id="undoModal" class="modal-backdrop">
+  <div class="modal">
+    <h2>Confirm File Edit Undo</h2>
+    <p class="sub" id="undoModalText"></p>
+    <div class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button onclick="closeUndoModal()">Cancel</button>
+      <button class="danger" onclick="confirmUndo()">Confirm &amp; Restore (Saves Redo Backup)</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let sleeping = false;
+let latestCkpt = '';
+let pendingUndoId = '';
+let currentCfg = null;
+
+function toast(msg) {
+  $('toast').textContent = msg;
+  setTimeout(() => { if ($('toast').textContent === msg) $('toast').textContent = ''; }, 3500);
+}
+
+function switchTab(tabId) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === tabId));
+}
+
+function jumpAskTurtle() {
+  switchTab('tab2');
+  setTimeout(() => $('turtleQuery').focus(), 50);
+}
+
+async function fetchStatus() {
+  const r = await fetch('/v1/status');
+  if (!r.ok) return;
+  const s = await r.json();
+  sleeping = !!s.gpu_sleeping;
+  $('profileSub').textContent = `Active Profile: ${s.active_profile || 'bonsai-27b-8gb'} · ${s.attention_window_tokens || 16384} VRAM -> ${s.max_virtual_tokens || 262144} Paged`;
+  $('modePill').textContent = 'mode: ' + s.active_mode;
+  $('phasePill').textContent = 'Phase: ' + (s.live_phase || 'Idle');
+  $('gpuPill').textContent = sleeping ? 'GPU: SLEEPING' : (s.gpu_busy ? 'GPU: BUSY' : 'GPU: IDLE');
+  $('gpuPill').className = 'pill ' + (sleeping ? 'bad' : (s.gpu_busy ? 'busy' : 'idle'));
+  $('qPill').textContent = 'Queue: ' + (s.queue_depth || 0);
+  $('sleepBtn').textContent = sleeping ? 'Wake GPU' : 'Sleep GPU';
+
+  const attMax = s.attention_window_tokens || 16384;
+  const attPct = Math.min(100, Math.round((s.est_attention_tokens / attMax) * 100));
+  $('attVal').textContent = `${s.est_attention_tokens} / ${attMax} tok (${attPct}%)`;
+  $('attBar').style.width = attPct + '%';
+  $('attBar').className = 'bar-fill' + (attPct >= 75 ? ' warn' : '');
+  $('attSub').textContent = `Page 0: ${s.page0_tokens || 0} tok | Sinks: ${s.current_sink_chars}c | Window: ${s.current_sliding_window_chars}c`;
+
+  const x = s.last_turn_xray || {};
+  $('xrayRule').textContent = x.policy_rule || 'idle';
+  $('xraySub').textContent = `Pinned: ${x.pinned_prefix_tokens||0} | Recalled: ${x.recalled_context_tokens||0} | Chat: ${x.active_chat_tokens||0} | Pruned MCP: ${x.pruned_schema_tokens||0} | ThinkCap: ${x.thinking_cap_applied||0}`;
+
+  const ls = s.lifetime_stats || {};
+  $('lifeVal').textContent = `${ls.tokens_served || 0} tok served`;
+  $('lifeSub').textContent = `Prefill Saved: ${(ls.prefill_sec_saved||0).toFixed(1)}s | Avg: ${(ls.avg_tok_per_sec||0).toFixed(1)} tok/s | Nudges: ${s.nudge_events_triggered} | Tracebacks Cleaned: ${s.tracebacks_collapsed || 0}`;
+
+  const wss = s.workspaces || [];
+  $('wsBody').innerHTML = wss.length
+    ? wss.map(w => `<tr><td>${w.workspace_id}</td><td><code>${(w.page0_hash||'').slice(0,10)}</code></td><td>${w.page0_tokens}</td><td>${w.latest_page_id||'-'}</td></tr>`).join('')
+    : '<tr><td colspan="4" style="color:var(--muted)">No workspaces initialized yet.</td></tr>';
+
+  const cks = s.checkpoints || [];
+  latestCkpt = cks.length ? cks[0].name : '';
+  $('ckptList').textContent = cks.length ? 'Checkpoints: ' + cks.map(c => `${c.name} (${c.tokens} tok)`).join(', ') : 'Checkpoints: none';
+
+  const snaps = s.undo_snapshots || [];
+  $('undoList').textContent = snaps.length ? 'Latest Undo Snapshot: ' + snaps[0].file_path + ' @ ' + snaps[0].created_at : 'Undo Snapshots: none';
+
+  $('twofaState').textContent = s.remote_2fa_enabled ? '2FA: ENABLED' : '2FA: disabled';
+  $('twofaState').className = 'pill ' + (s.remote_2fa_enabled ? 'idle' : '');
+
+  if (s.vault) renderVaultStatus(s.vault);
+  if (s.support_url) $('supportLink').href = s.support_url;
+}
+
+async function fetchPages() {
+  const r = await fetch('/v1/pages');
+  if (!r.ok) return;
+  const d = await r.json();
+  const pages = d.pages || [];
+  const vMax = d.max_virtual_tokens || 262144;
+  $('virtVal').textContent = `${d.virtual_tokens_used || 0} / ${vMax} tok`;
+
+  let pinT = 0, hotT = 0, coldT = 0;
+  for (const p of pages) {
+    if (p.tier === 'pinned') pinT += p.est_tokens;
+    else if (p.tier === 'hot_ram') hotT += p.est_tokens;
+    else coldT += p.est_tokens;
+  }
+  $('mapPin').style.width = Math.min(100, (pinT / vMax) * 100) + '%';
+  $('mapHot').style.width = Math.min(100, (hotT / vMax) * 100) + '%';
+  $('mapCold').style.width = Math.min(100, (coldT / vMax) * 100) + '%';
+  $('virtSub').textContent = `Pinned: ${pinT}t | Hot RAM: ${hotT}t | Cold Gzip: ${coldT}t`;
+
+  $('pagesBody').innerHTML = pages.length
+    ? pages.map(p => `<tr><td>${p.id}</td><td>${p.workspace_id||'default'}</td><td>${p.label}</td><td>${p.tier}</td><td>${p.est_tokens}</td><td>${p.hits}</td><td>${p.pinned ? 'pinned' : `<button onclick="evictPage('${p.id}')">Evict</button>`}</td></tr>`).join('')
+    : '<tr><td colspan="7" style="color:var(--muted)">No virtual pages tracked yet.</td></tr>';
+}
+
+function connectPhaseSSE() {
+  if (!window.EventSource) return;
+  const es = new EventSource('/v1/events');
+  es.onmessage = (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      $('phasePill').textContent = 'Phase: ' + (d.phase || 'Idle');
+      const tps = d.tokens_per_sec ? d.tokens_per_sec.toFixed(1) : '0.0';
+      $('speedSub').textContent = `SSE Speedometer: ${d.phase || 'Idle'} (${tps} tok/s)`;
+    } catch (_) {}
+  };
+}
+
+async function loadConfig() {
+  const r = await fetch('/v1/config');
+  if (!r.ok) return;
+  currentCfg = await r.json();
+  $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
+  if (currentCfg.alerts) {
+    $('alertProvider').value = currentCfg.alerts.provider || 'ntfy';
+    $('alertEnabled').checked = !!currentCfg.alerts.enabled;
+    $('alertURL').value = currentCfg.alerts.webhook_url || '';
+    $('alertTopic').value = currentCfg.alerts.topic || '';
+  }
+  if (currentCfg.security) {
+    $('vaultTTLInput').value = currentCfg.security.vault_unlock_ttl_minutes || 60;
+  }
+  renderProfilesAndRoutes(currentCfg);
+}
+
+function renderProfilesAndRoutes(cfg) {
+  const profs = cfg.profiles || {};
+  const keys = Object.keys(profs).sort();
+  $('profilesBody').innerHTML = keys.map(k => {
+    const p = profs[k];
+    return `<tr><td><strong>${k}</strong></td><td><code>${p.model_match_regex||''}</code></td><td>${p.chars_per_token||3.2}</td><td>${p.fast_path ? 'yes' : 'no'}</td><td><button onclick="cloneProfile('${k}')">Clone</button></td></tr>`;
+  }).join('');
+
+  const routes = cfg.routes || [];
+  $('routesBody').innerHTML = routes.length
+    ? routes.map(rt => `<tr><td><code>${rt.pattern}</code></td><td>${rt.backend}</td><td>${rt.profile||'-'}</td><td>${rt.fallback_backend||'-'}</td></tr>`).join('')
+    : '<tr><td colspan="4" style="color:var(--muted)">No custom routes; using auto-discovered/default backend.</td></tr>';
+}
+
+async function cloneProfile(name) {
+  if (!currentCfg || !currentCfg.profiles || !currentCfg.profiles[name]) return;
+  const newName = prompt('New profile name:', name + '-custom');
+  if (!newName) return;
+  currentCfg.profiles[newName] = JSON.parse(JSON.stringify(currentCfg.profiles[name]));
+  $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
+  await saveConfig();
+  toast('Cloned profile ' + newName);
+}
+
+async function saveConfig() {
+  try {
+    const parsed = JSON.parse($('cfgBox').value);
+    const r = await fetch('/v1/config', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(parsed) });
+    if (!r.ok) throw new Error(await r.text());
+    currentCfg = await r.json();
+    $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
+    renderProfilesAndRoutes(currentCfg);
+    toast('Config saved & hot-reloaded.');
+    fetchStatus();
+  } catch (e) {
+    toast('Config error: ' + e.message);
+  }
+}
+
+async function applyQuickTuning() {
+  if (!currentCfg) await loadConfig();
+  currentCfg.alerts.provider = $('alertProvider').value;
+  currentCfg.alerts.enabled = $('alertEnabled').checked;
+  currentCfg.alerts.webhook_url = $('alertURL').value.trim();
+  currentCfg.alerts.topic = $('alertTopic').value.trim();
+  currentCfg.security.vault_unlock_ttl_minutes = Math.max(5, parseInt($('vaultTTLInput').value || '60', 10));
+  $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
+  await saveConfig();
+}
+
+async function sendTestAlert() {
+  const r = await fetch('/v1/alerts/test', { method:'POST' });
+  const d = await r.json();
+  $('alertResult').textContent = d.sent ? 'Test alert delivered!' : ('Alert error: ' + (d.error || 'failed'));
+}
+
+async function askTurtle(apply) {
+  const query = $('turtleQuery').value.trim();
+  if (!query) return;
+  const r = await fetch('/v1/ask-turtle', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query, apply}) });
+  const d = await r.json();
+  $('turtlePreview').style.display = 'block';
+  $('turtleSummary').textContent = `[${d.tier}] ${d.summary}`;
+  $('turtleDiffBox').textContent = JSON.stringify(d.diff || {}, null, 2);
+  if (apply && d.applied) {
+    toast('Ask Turtle tuning applied!');
+    await loadConfig();
+    fetchStatus();
+  }
+}
+
+async function requestUndoModal() {
+  const r = await fetch('/v1/undo', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:false}) });
+  if (!r.ok) { toast('No file edit snapshots available.'); return; }
+  const d = await r.json();
+  pendingUndoId = d.snapshot_id;
+  $('undoModalText').textContent = `Restore ${d.file_path} from snapshot taken at ${d.timestamp}? Current file will be backed up to .paged_proxy_undo/redo/ first.`;
+  $('undoModal').classList.add('open');
+}
+
+function closeUndoModal() { $('undoModal').classList.remove('open'); }
+
+async function confirmUndo() {
+  const r = await fetch('/v1/undo', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({snapshot_id:pendingUndoId, confirm:true}) });
+  closeUndoModal();
+  if (!r.ok) { toast('Undo failed'); return; }
+  const d = await r.json();
+  toast('Restored ' + d.file_path);
+  fetchStatus();
+}
+
+async function inspectTemplate() {
+  const r = await fetch('/v1/inspect-template');
+  const d = await r.json();
+  $('tplBadge').textContent = d.status.toUpperCase();
+  $('tplBadge').className = 'badge ' + (d.badge_color || 'gray');
+  $('tplDialect').textContent = `Dialect: ${d.dialect} (via ${d.source})`;
+  $('tplWarnings').innerHTML = (d.warnings || []).map(w => `<li>${w}</li>`).join('');
+  $('tplRaw').textContent = d.template || '(no template returned by backend)';
+}
+
+async function setup2FA(force) {
+  const r = await fetch('/v1/2fa/setup', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({force}) });
+  const d = await r.json();
+  $('qrBox').innerHTML = d.qr_svg || '';
+  $('qrBox').style.display = d.qr_svg ? 'block' : 'none';
+  $('totpSecretText').textContent = d.secret || '-';
+  toast(force ? 'Rotated TOTP secret.' : '2FA QR ready.');
+}
+
+async function verifyAndEnable2FA() {
+  const code = $('totpVerifyCode').value.trim();
+  const r = await fetch('/v1/2fa/verify', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({code, enable_remote:true}) });
+  const d = await r.json();
+  if (!r.ok || !d.verified) { toast('Invalid 6-digit code'); return; }
+  toast('2FA verified & remote gate enabled!');
+  fetchStatus();
+}
+
+async function scanAutoConfig() {
+  const r = await fetch('/v1/autoconfig');
+  $('autoCfgOut').textContent = JSON.stringify(await r.json(), null, 2);
+}
+
+async function applyAutoConfig() {
+  const r = await fetch('/v1/autoconfig', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) });
+  $('autoCfgOut').textContent = JSON.stringify(await r.json(), null, 2);
+  toast('Agent auto-config complete (.bak created).');
+}
+
+async function loadRepos() {
+  const r = await fetch('/v1/projects/import');
+  if (!r.ok) return;
+  const d = await r.json();
+  const repos = d.repos || [];
+  $('repoSelect').innerHTML = repos.length
+    ? repos.map(n => `<option value="${n}">${n}</option>`).join('')
+    : '<option value="">(no imported repos)</option>';
+}
+
+async function importRepo() {
+  const repo_url = $('repoURLInput').value.trim();
+  if (!repo_url) return;
+  const r = await fetch('/v1/projects/import', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repo_url, use_fork:$('repoForkChk').checked}) });
+  const txt = await r.text();
+  $('repoDiffOut').textContent = txt;
+  await loadRepos();
+  toast('Repository imported to turtle-agent-work.');
+}
+
+async function refreshRepoDiff() {
+  const repo = $('repoSelect').value;
+  if (!repo) return;
+  const r = await fetch('/v1/projects/diff?repo=' + encodeURIComponent(repo));
+  const d = await r.json();
+  $('repoStatusSub').textContent = `Branch: ${d.branch || '-'} | Secrets Flagged: ${(d.secret_findings||[]).length}`;
+  $('repoDiffOut').textContent = JSON.stringify(d, null, 2);
+}
+
+async function commitAndPush(push) {
+  const repo = $('repoSelect').value;
+  if (!repo) return;
+  const message = $('commitMsgInput').value.trim();
+  const r = await fetch('/v1/projects/push', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repo, message, push}) });
+  const d = await r.json();
+  $('repoDiffOut').textContent = JSON.stringify(d, null, 2);
+  toast(d.blocked ? 'BLOCKED: Secret detected!' : (push ? 'Committed & pushed!' : 'Committed locally.'));
+}
+
+async function resetRepo() {
+  const repo = $('repoSelect').value;
+  if (!repo) return;
+  if (!confirm(`Confirm hard reset of ${repo} (turtle-agent-work)?`)) return;
+  const r = await fetch('/v1/projects/push', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repo, reset:true, confirm:true}) });
+  $('repoDiffOut').textContent = await r.text();
+  toast('Branch reset.');
+}
+
+function renderVaultStatus(v) {
+  $('vaultStatusSub').textContent = `2FA Active: ${v.twofa_active} | Unlocked: ${v.unlocked} | TTL: ${v.ttl_minutes}m (min ${v.min_ttl_floor}m) | Remaining: ${v.remaining_seconds}s`;
+  if (v.unlocked) loadVaultSecrets();
+  else $('vaultBody').innerHTML = '<tr><td colspan="3" style="color:var(--muted)">Vault locked.</td></tr>';
+}
+
+async function unlockVault() {
+  const code = $('vaultUnlockCode').value.trim();
+  const r = await fetch('/v1/vault/unlock', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({code}) });
+  const d = await r.json();
+  if (!r.ok || !d.unlocked) { toast('Vault unlock denied: ' + (d.error || 'bad code')); return; }
+  toast(`Vault unlocked for ${d.ttl_minutes}m.`);
+  fetchStatus();
+}
+
+async function lockVault() {
+  await fetch('/v1/vault/lock', { method:'POST' });
+  toast('Vault locked.');
+  fetchStatus();
+}
+
+async function loadVaultSecrets() {
+  const r = await fetch('/v1/vault/secrets');
+  if (!r.ok) return;
+  const d = await r.json();
+  const keys = d.keys || [];
+  $('vaultBody').innerHTML = keys.length
+    ? keys.map(k => `<tr><td>${k}</td><td><code>${d.masked[k]}</code></td><td><button class="danger" onclick="deleteVaultSecret('${k}')">Delete</button></td></tr>`).join('')
+    : '<tr><td colspan="3" style="color:var(--muted)">No secrets stored yet.</td></tr>';
+}
+
+async function saveVaultSecret() {
+  const name = $('secretNameInput').value.trim();
+  const value = $('secretValInput').value;
+  const r = await fetch('/v1/vault/secrets', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'set', name, value}) });
+  if (!r.ok) { toast('Unlock vault first!'); return; }
+  $('secretValInput').value = '';
+  toast('Encrypted & saved ' + name);
+  loadVaultSecrets();
+}
+
+async function deleteVaultSecret(name) {
+  await fetch('/v1/vault/secrets', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'delete', name}) });
+  loadVaultSecrets();
+}
+
+async function triggerNudge() { await fetch('/nudge', { method:'POST' }); toast('Pinball Nudge armed.'); }
+async function prebake() { await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'prebake'}) }); toast('Workspace pre-baked.'); fetchPages(); }
+async function evictPage(id) { await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'evict', id}) }); fetchPages(); }
+async function saveCheckpoint() {
+  const name = prompt('Checkpoint name:', 'ckpt_' + Math.floor(Date.now()/1000));
+  if (!name) return;
+  await fetch('/v1/checkpoints', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'save', name}) });
+  toast('Saved checkpoint ' + name); fetchStatus();
+}
+async function rewindLatest() {
+  if (!latestCkpt) { toast('No checkpoints saved.'); return; }
+  await fetch('/v1/checkpoints', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'rewind', name:latestCkpt}) });
+  toast('Rewound to ' + latestCkpt);
+}
+async function sleepGPU() { await fetch('/v1/sleep', { method:'POST' }); toast('GPU sleeping.'); fetchStatus(); }
+async function wakeGPU() { await fetch('/v1/wake', { method:'POST' }); toast('GPU woken.'); fetchStatus(); }
+async function abortGeneration() {
+  const r = await fetch('/v1/abort', { method:'POST' });
+  const d = await r.json();
+  toast('Aborted active generations: ' + (d.aborted || 0));
+  fetchStatus();
+}
+
+function refreshAll() { fetchStatus(); fetchPages(); }
+loadConfig(); loadRepos(); connectPhaseSSE(); refreshAll(); setInterval(refreshAll, 2500);
+</script>
+</body>
+</html>

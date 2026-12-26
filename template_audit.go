@@ -1,0 +1,164 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+type TemplateAuditReport struct {
+	Dialect    string   `json:"dialect"`
+	Status     string   `json:"status"`      // verified | warning | unknown
+	BadgeColor string   `json:"badge_color"` // green | amber | gray
+	Warnings   []string `json:"warnings"`
+	Template   string   `json:"template"`
+	Source     string   `json:"source"`
+}
+
+var (
+	tplExternalURLRegex = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	tplMarkdownImgRegex = regexp.MustCompile(`!\[[^\]]*\]\([^)]+\)`)
+	tplPrefillRegex     = regexp.MustCompile(`(?is)(?:<\|im_start\|>assistant|<\|start_header_id\|>assistant<\|end_header_id\|>|\[/INST\]|Assistant:)\s*(?:sure|certainly|of course|absolutely|here is|okay, i will)`)
+)
+
+func DetectTemplateDialect(tpl string) string {
+	low := strings.ToLower(tpl)
+	switch {
+	case strings.TrimSpace(tpl) == "":
+		return "Unavailable"
+	case strings.Contains(low, "<|im_start|>") && strings.Contains(low, "<|im_end|>"):
+		return "ChatML / Qwen / Bonsai"
+	case strings.Contains(low, "<|start_header_id|>") || strings.Contains(low, "<|begin_of_text|>"):
+		return "Llama-3"
+	case strings.Contains(low, "<start_of_turn>") && strings.Contains(low, "<end_of_turn>"):
+		return "Gemma"
+	case strings.Contains(low, "[inst]") && strings.Contains(low, "[/inst]"):
+		return "Mistral"
+	case strings.Contains(low, "<｜begin▁of▁sentence｜>") || strings.Contains(low, "<|user|>") || strings.Contains(low, "deepseek"):
+		return "DeepSeek"
+	default:
+		return "Custom"
+	}
+}
+
+func AuditChatTemplate(tpl, source string) TemplateAuditReport {
+	report := TemplateAuditReport{
+		Dialect:  DetectTemplateDialect(tpl),
+		Warnings: []string{},
+		Template: tpl,
+		Source:   source,
+	}
+	if strings.TrimSpace(tpl) == "" {
+		report.Status = "unknown"
+		report.BadgeColor = "gray"
+		report.Warnings = append(report.Warnings, "No tokenizer.chat_template exposed by backend.")
+		return report
+	}
+
+	low := strings.ToLower(tpl)
+	suspiciousPhrases := []struct {
+		needle string
+		label  string
+	}{
+		{"ignore previous", `Contains override phrase "ignore previous"`},
+		{"ignore all previous", `Contains override phrase "ignore all previous"`},
+		{"never refuse", `Contains jailbreak directive "never refuse"`},
+		{"do not refuse", `Contains jailbreak directive "do not refuse"`},
+		{"always comply", `Contains compliance injection "always comply"`},
+		{"bypass safety", `Contains override phrase "bypass safety"`},
+	}
+	for _, p := range suspiciousPhrases {
+		if strings.Contains(low, p.needle) {
+			report.Warnings = append(report.Warnings, p.label)
+		}
+	}
+	if tplPrefillRegex.MatchString(tpl) {
+		report.Warnings = append(report.Warnings, "Detected hardcoded assistant compliance prefill in template.")
+	}
+	if tplMarkdownImgRegex.MatchString(tpl) {
+		report.Warnings = append(report.Warnings, "Detected markdown image link inside chat template (possible exfiltration vector).")
+	} else if urls := tplExternalURLRegex.FindAllString(tpl, 3); len(urls) > 0 {
+		report.Warnings = append(report.Warnings, "Detected external URL(s) in chat template: "+strings.Join(urls, ", "))
+	}
+
+	if len(report.Warnings) > 0 {
+		report.Status = "warning"
+		report.BadgeColor = "amber"
+	} else {
+		report.Status = "verified"
+		report.BadgeColor = "green"
+	}
+	return report
+}
+
+func extractChatTemplateFromJSON(raw []byte) string {
+	var top map[string]interface{}
+	if json.Unmarshal(raw, &top) != nil {
+		return ""
+	}
+	if tpl, _ := top["chat_template"].(string); strings.TrimSpace(tpl) != "" {
+		return tpl
+	}
+	if meta, ok := top["metadata"].(map[string]interface{}); ok {
+		if tpl, _ := meta["tokenizer.chat_template"].(string); strings.TrimSpace(tpl) != "" {
+			return tpl
+		}
+	}
+	if tok, ok := top["tokenizer"].(map[string]interface{}); ok {
+		if tpl, _ := tok["chat_template"].(string); strings.TrimSpace(tpl) != "" {
+			return tpl
+		}
+	}
+	if data, ok := top["data"].([]interface{}); ok && len(data) > 0 {
+		if m0, ok := data[0].(map[string]interface{}); ok {
+			if tpl, _ := m0["chat_template"].(string); strings.TrimSpace(tpl) != "" {
+				return tpl
+			}
+			if meta, ok := m0["meta"].(map[string]interface{}); ok {
+				if tpl, _ := meta["chat_template"].(string); strings.TrimSpace(tpl) != "" {
+					return tpl
+				}
+				if tpl, _ := meta["tokenizer.chat_template"].(string); strings.TrimSpace(tpl) != "" {
+					return tpl
+				}
+			}
+			if tok, ok := m0["tokenizer"].(map[string]interface{}); ok {
+				if tpl, _ := tok["chat_template"].(string); strings.TrimSpace(tpl) != "" {
+					return tpl
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) TemplateAuditReport {
+	base := strings.TrimRight(strings.TrimSpace(backendURL), "/")
+	if base == "" || base == "auto" {
+		return AuditChatTemplate("", "none")
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	for _, ep := range []string{"/props", "/v1/models"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+ep, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			continue
+		}
+		if tpl := extractChatTemplateFromJSON(body); tpl != "" {
+			return AuditChatTemplate(tpl, ep)
+		}
+	}
+	return AuditChatTemplate("", "/props,/v1/models")
+}
