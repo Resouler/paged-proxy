@@ -29,7 +29,7 @@
 2. Start your local model server (`llama-server`, LM Studio, or Ollama) and launch `paged_proxy.exe`.
 3. Open the **4-Tab Dashboard** at **`http://127.0.0.1:8080`**.
 4. Point your coding agent (**OpenCode**, **Cline**, **Roo Code**, or **Claude Code**) to:
-   - **OpenAI-Compatible Base URL:** `http://127.0.0`
+   - **OpenAI-Compatible Base URL:** `http://127.0.0.1:8080`
    - **Anthropic-Compatible Base URL:** `http://127.0.0.1:8080`
 
 ### Verify Build & All 23 Subsystems
