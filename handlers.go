@@ -1416,6 +1416,11 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 							return true
 						}
 					}
+					for len(streamToolTracker.Completed) > 0 {
+						tc := streamToolTracker.Completed[0]
+						streamToolTracker.Completed = streamToolTracker.Completed[1:]
+						s.pm.CheckFullWriteGuard(tc[0], tc[1], cfg.MaxFullWriteLines)
+					}
 
 					deltaTxt, isReason := extractSSEDelta(chunkStr)
 					if strings.Contains(deltaTxt, "<think>") {

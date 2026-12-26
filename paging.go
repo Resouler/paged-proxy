@@ -611,6 +611,7 @@ type PageManager struct {
 	page0Hash          string
 	page0Tokens        int
 	activePageID       string
+	activeWorkDir	   string
 	symbols            map[string][]string
 	checkpoints        map[string]KVCheckpoint
 	totalVirtualTokens int
@@ -752,6 +753,32 @@ func (pm *PageManager) BuildContinuityAnchor(wsID string) string {
 	return anchor
 }
 
+var workDirLineRegex = regexp.MustCompile(`(?im)^(?:working directory|workspace(?: root| path)?|current directory|cwd)\s*:\s*(.+)$`)
+
+func extractWorkspaceDir(prefixText string) string {
+	if m := workDirLineRegex.FindStringSubmatch(prefixText); len(m) > 1 {
+		dir := strings.TrimSpace(strings.Trim(m[1], "\"'`"))
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return filepath.Clean(dir)
+		}
+	}
+	return ""
+}
+
+func (pm *PageManager) resolveWorkPath(filePath string) string {
+	clean := filepath.Clean(strings.TrimSpace(filePath))
+	if filepath.IsAbs(clean) {
+		return clean
+	}
+	pm.mu.RLock()
+	wd := pm.activeWorkDir
+	pm.mu.RUnlock()
+	if wd != "" {
+		return filepath.Join(wd, clean)
+	}
+	return clean
+}
+
 func (pm *PageManager) EnsurePage0(prefixText string, cfg ProxyConfig) (int, bool) {
 	return pm.EnsureWorkspacePage0("ws_default", prefixText, cfg)
 }
@@ -770,6 +797,9 @@ func (pm *PageManager) EnsureWorkspacePage0(wsID, prefixText string, cfg ProxyCo
 	}
 
 	pm.mu.Lock()
+		if wd := extractWorkspaceDir(prefixText); wd != "" {
+		pm.activeWorkDir = wd
+	}
 	ws, exists := pm.workspaces[wsID]
 	if exists && ws.Page0Hash == h && ws.Page0ID != "" {
 		ws.LastUsed = time.Now()
@@ -1296,7 +1326,7 @@ func (pm *PageManager) SpeculativeReadAheadFromThink(text string) {
 
 // Pre-Edit File Snapshots & 2-Step Confirmed Undo
 func (pm *PageManager) SnapshotFileForEdit(filePath string) (UndoSnapshot, bool) {
-	clean := filepath.Clean(filePath)
+	clean := pm.resolveWorkPath(filePath)
 	data, err := os.ReadFile(clean)
 	if err != nil {
 		return UndoSnapshot{}, false
@@ -1660,7 +1690,7 @@ func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines i
 	if filePath == "" || content == "" {
 		return false, ""
 	}
-	existing, err := os.ReadFile(filePath)
+	existing, err := os.ReadFile(pm.resolveWorkPath(filePath))
 	if err != nil {
 		return false, ""
 	}

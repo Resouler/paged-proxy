@@ -345,7 +345,9 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 			if strings.HasPrefix(argStr, "{") && strings.HasSuffix(argStr, "}") {
 				var tmp interface{}
 				if json.Unmarshal([]byte(argStr), &tmp) == nil {
-					slot.checked = true
+				slot.checked = true
+				st.Completed = append(st.Completed, [2]string{slot.name, argStr})
+
 					if tripped, msg := lb.RecordAndCheckToolCall(slot.name, argStr, maxIdentical); tripped {
 						return true, msg
 					}
@@ -357,6 +359,7 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 		for _, slot := range st.slots {
 			if slot.name != "" && !slot.checked {
 				slot.checked = true
+				st.Completed = append(st.Completed, [2]string{slot.name, slot.args.String()})
 				if tripped, msg := lb.RecordAndCheckToolCall(slot.name, slot.args.String(), maxIdentical); tripped {
 					return true, msg
 				}
