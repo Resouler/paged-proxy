@@ -1,0 +1,32 @@
+name: Build & Self-Test paged_proxy
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build paged_proxy.exe
+        run: go build -ldflags="-s -w" -o paged_proxy.exe .
+
+      - name: Run 23-Check Built-In Self-Test
+        run: .\paged_proxy.exe --self-test
+
+      - name: Upload Windows Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: paged_proxy-windows-x64
+          path: paged_proxy.exe
