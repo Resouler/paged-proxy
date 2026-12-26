@@ -43,7 +43,7 @@ func DetectTemplateDialect(tpl string) string {
 		return "Gemma"
 	case strings.Contains(low, "[inst]") && strings.Contains(low, "[/inst]"):
 		return "Mistral"
-	case strings.Contains(low, "<｜begin▁of▁sentence｜>") || strings.Contains(low, "<|user|>") || strings.Contains(low, "deepseek"):
+	case strings.Contains(low, "｜user｜") || strings.Contains(low, "｜assistant｜") || strings.Contains(low, "<|user|>") || strings.Contains(low, "deepseek"):
 		return "DeepSeek"
 	default:
 		return "Custom"
@@ -304,7 +304,42 @@ func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) Templa
 		return AuditChatTemplate("", "none")
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	var modelHints []string
+	var loadedHints []string
+	var fallbackHints []string
+
+	// Query LM Studio /api/v0/models first to isolate the actively loaded model.
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v0/models", nil); err == nil {
+		if resp, err := client.Do(req); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+			resp.Body.Close()
+			if resp.StatusCode < 400 {
+				var v0Doc struct {
+					Data []struct {
+						ID    string `json:"id"`
+						Path  string `json:"path"`
+						State string `json:"state"`
+					} `json:"data"`
+				}
+				if json.Unmarshal(body, &v0Doc) == nil {
+					for _, m := range v0Doc.Data {
+						hint := m.Path
+						if hint == "" {
+							hint = m.ID
+						}
+						if hint == "" {
+							continue
+						}
+						if strings.EqualFold(m.State, "loaded") {
+							loadedHints = append(loadedHints, hint)
+						} else {
+							fallbackHints = append(fallbackHints, hint)
+						}
+					}
+				}
+			}
+		}
+	}
+
 	for _, ep := range []string{"/props", "/v1/models"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+ep, nil)
 		if err != nil {
@@ -322,7 +357,7 @@ func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) Templa
 		if tpl := extractChatTemplateFromJSON(body); tpl != "" {
 			return AuditChatTemplate(tpl, ep)
 		}
-		if ep == "/v1/models" {
+		if ep == "/v1/models" && len(loadedHints) == 0 && len(fallbackHints) == 0 {
 			var modelsDoc struct {
 				Data []struct {
 					ID string `json:"id"`
@@ -331,13 +366,18 @@ func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) Templa
 			if json.Unmarshal(body, &modelsDoc) == nil {
 				for _, m := range modelsDoc.Data {
 					if m.ID != "" {
-						modelHints = append(modelHints, m.ID)
+						fallbackHints = append(fallbackHints, m.ID)
 					}
 				}
 			}
 		}
 	}
-	if tpl, src := discoverLocalGGUFTemplate(modelHints); tpl != "" {
+
+	hints := loadedHints
+	if len(hints) == 0 {
+		hints = fallbackHints
+	}
+	if tpl, src := discoverLocalGGUFTemplate(hints); tpl != "" {
 		return AuditChatTemplate(tpl, src)
 	}
 	return AuditChatTemplate("", "/props,/v1/models")
