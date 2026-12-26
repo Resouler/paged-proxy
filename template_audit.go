@@ -206,7 +206,7 @@ func ReadChatTemplateFromGGUF(ggufPath string) (string, error) {
 		}
 	}
 
-	for i := uint64(0); i < kvCount && i < 2048; i++ {
+	for i := uint64(0); i < kvCount && i < 16384; i++ {
 		key, err := readStr()
 		if err != nil {
 			return "", err
@@ -234,6 +234,22 @@ func discoverLocalGGUFTemplate(modelHints []string) (string, string) {
 		filepath.Join(home, ".lmstudio", "models"),
 		filepath.Join(home, ".cache", "lm-studio", "models"),
 	}
+	for _, cfgPath := range []string{
+		filepath.Join(home, ".lmstudio", "settings.json"),
+		filepath.Join(home, ".cache", "lm-studio", "settings.json"),
+	} {
+		if raw, err := os.ReadFile(cfgPath); err == nil {
+			var lmCfg map[string]interface{}
+			if json.Unmarshal(raw, &lmCfg) == nil {
+				for _, k := range []string{"downloadsFolder", "modelsDirectory", "modelsFolder"} {
+					if dir, ok := lmCfg[k].(string); ok && strings.TrimSpace(dir) != "" {
+						roots = append([]string{strings.TrimSpace(dir)}, roots...)
+					}
+				}
+			}
+		}
+	}
+
 	var fallbackPath string
 	var matchedPath string
 	for _, root := range roots {
@@ -280,6 +296,7 @@ func discoverLocalGGUFTemplate(modelHints []string) (string, string) {
 	}
 	return "", ""
 }
+
 
 func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) TemplateAuditReport {
 	base := strings.TrimRight(strings.TrimSpace(backendURL), "/")
