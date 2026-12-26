@@ -571,15 +571,38 @@ async function confirmUndo() {
   fetchStatus();
 }
 
-async function inspectTemplate() {
-  const r = await fetch('/v1/inspect-template');
+async function inspectTemplate(ggufPath = '') {
+  const q = ggufPath ? ('?gguf_path=' + encodeURIComponent(ggufPath)) : '';
+  const r = await fetch('/v1/inspect-template' + q);
   const d = await r.json();
   $('tplBadge').textContent = d.status.toUpperCase();
   $('tplBadge').className = 'badge ' + (d.badge_color || 'gray');
   $('tplDialect').textContent = `Dialect: ${d.dialect} (via ${d.source})`;
   $('tplWarnings').innerHTML = (d.warnings || []).map(w => `<li>${w}</li>`).join('');
   $('tplRaw').textContent = d.template || '(no template returned by backend)';
+
+  let wrap = $('tplPickerWrap');
+  if (!wrap && $('tplDialect')) {
+    wrap = document.createElement('div');
+    wrap.id = 'tplPickerWrap';
+    wrap.style.cssText = 'display:none;margin-top:8px;';
+    wrap.innerHTML = `<label style="font-size:12px;color:#94a3b8;">Multiple GGUF files found — select loaded model:</label>
+      <select id="tplCandidateSelect" onchange="inspectTemplate(this.value)" style="margin-top:4px;width:100%;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px;font-size:12px;"></select>`;
+    $('tplDialect').insertAdjacentElement('afterend', wrap);
+  }
+  const sel = $('tplCandidateSelect');
+  if (wrap && sel && Array.isArray(d.candidates) && d.candidates.length > 1) {
+    wrap.style.display = 'block';
+    sel.innerHTML = d.candidates.map(p => {
+      const name = p.split(/[/\\]/).pop();
+      const isSel = (d.selected === p) ? 'selected' : '';
+      return `<option value="${p.replace(/"/g, '&quot;')}" ${isSel}>${name}</option>`;
+    }).join('');
+  } else if (wrap) {
+    wrap.style.display = 'none';
+  }
 }
+
 
 async function setup2FA(force) {
   const r = await fetch('/v1/2fa/setup', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({force}) });

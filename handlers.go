@@ -938,11 +938,15 @@ func (s *ProxyServer) handleAutoConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *ProxyServer) handleInspectTemplate(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
-	target := strings.TrimSpace(r.URL.Query().Get("backend"))
-	if target == "" {
-		target, _, _, _, _ = s.resolveRoute(cfg, "")
+	be := strings.TrimSpace(r.URL.Query().Get("backend"))
+	if be == "" {
+		be = cfg.BackendURL
 	}
-	report := FetchAndAuditBackendTemplate(r.Context(), target)
+	if be == "" || be == "auto" {
+		be = s.resolvedBackend()
+	}
+	ggufPath := strings.TrimSpace(r.URL.Query().Get("gguf_path"))
+	report := FetchAndAuditBackendTemplate(r.Context(), be, ggufPath)
 	writeJSON(w, http.StatusOK, report)
 }
 

@@ -22,6 +22,8 @@ type TemplateAuditReport struct {
 	Warnings   []string `json:"warnings"`
 	Template   string   `json:"template"`
 	Source     string   `json:"source"`
+	Selected   string   `json:"selected,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
 }
 
 var (
@@ -225,10 +227,10 @@ func ReadChatTemplateFromGGUF(ggufPath string) (string, error) {
 	return "", fmt.Errorf("tokenizer.chat_template not found in GGUF metadata")
 }
 
-func discoverLocalGGUFTemplate(modelHints []string) (string, string) {
+func modelRoots() []string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return "", ""
+		return nil
 	}
 	roots := []string{
 		filepath.Join(home, ".lmstudio", "models"),
@@ -249,10 +251,36 @@ func discoverLocalGGUFTemplate(modelHints []string) (string, string) {
 			}
 		}
 	}
+	return roots
+}
 
+func isInsideModelRoots(target string) bool {
+	if !strings.HasSuffix(strings.ToLower(target), ".gguf") {
+		return false
+	}
+	cleanTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	for _, root := range modelRoots() {
+		cleanRoot, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(cleanRoot, cleanTarget)
+		if err == nil && !strings.HasPrefix(rel, "..") {
+			return true
+		}
+	}
+	return false
+}
+
+func discoverLocalGGUFTemplate(modelHints []string, selectedGGUF string) (string, string, string, []string) {
+	var allMatches []string
+	var exactMatch string
 	var fallbackPath string
-	var matchedPath string
-	for _, root := range roots {
+
+	for _, root := range modelRoots() {
 		if _, err := os.Stat(root); err != nil {
 			continue
 		}
@@ -275,114 +303,126 @@ func discoverLocalGGUFTemplate(modelHints []string) (string, string) {
 				}
 				baseHint := filepath.Base(lh)
 				if lowStem == baseHint {
-					matchedPath = p
-					return filepath.SkipAll
+					exactMatch = p
 				}
-				if matchedPath == "" && (strings.Contains(lowPath, lh) || (baseHint != "" && strings.Contains(lowPath, baseHint))) {
-					matchedPath = p
+				if strings.Contains(lowPath, lh) || (baseHint != "" && strings.Contains(lowPath, baseHint)) {
+					allMatches = append(allMatches, p)
+					break
 				}
 			}
 			return nil
 		})
-		if matchedPath != "" {
-			break
+	}
+
+	target := ""
+	if selectedGGUF != "" && isInsideModelRoots(selectedGGUF) {
+		if _, err := os.Stat(selectedGGUF); err == nil {
+			target = selectedGGUF
 		}
 	}
-	target := matchedPath
+	if target == "" && exactMatch != "" {
+		target = exactMatch
+	}
+	if target == "" && len(allMatches) > 0 {
+		target = allMatches[0]
+	}
 	if target == "" {
 		target = fallbackPath
 	}
 	if target == "" {
-		return "", ""
+		return "", "", "", nil
 	}
 	if tpl, err := ReadChatTemplateFromGGUF(target); err == nil && strings.TrimSpace(tpl) != "" {
-		return tpl, "gguf:" + filepath.Base(target)
+		return tpl, "gguf:" + filepath.Base(target), target, allMatches
 	}
-	return "", ""
+	return "", "", target, allMatches
 }
-
-
-func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string) TemplateAuditReport {
-	base := strings.TrimRight(strings.TrimSpace(backendURL), "/")
-	if base == "" || base == "auto" {
-		return AuditChatTemplate("", "none")
-	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	var loadedHints []string
-	var fallbackHints []string
-
-	// Query LM Studio /api/v0/models first to isolate the actively loaded model.
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v0/models", nil); err == nil {
-		if resp, err := client.Do(req); err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-			resp.Body.Close()
-			if resp.StatusCode < 400 {
-				var v0Doc struct {
-					Data []struct {
-						ID    string `json:"id"`
-						Path  string `json:"path"`
-						State string `json:"state"`
-					} `json:"data"`
-				}
-				if json.Unmarshal(body, &v0Doc) == nil {
-					for _, m := range v0Doc.Data {
-						hint := m.Path
-						if hint == "" {
-							hint = m.ID
-						}
-						if hint == "" {
-							continue
-						}
-						if strings.EqualFold(m.State, "loaded") {
-							loadedHints = append(loadedHints, hint)
-						} else {
-							fallbackHints = append(fallbackHints, hint)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	for _, ep := range []string{"/props", "/v1/models"} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+ep, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-		resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			continue
-		}
-		if tpl := extractChatTemplateFromJSON(body); tpl != "" {
-			return AuditChatTemplate(tpl, ep)
-		}
-		if ep == "/v1/models" && len(loadedHints) == 0 && len(fallbackHints) == 0 {
-			var modelsDoc struct {
-				Data []struct {
-					ID string `json:"id"`
-				} `json:"data"`
-			}
-			if json.Unmarshal(body, &modelsDoc) == nil {
-				for _, m := range modelsDoc.Data {
-					if m.ID != "" {
-						fallbackHints = append(fallbackHints, m.ID)
-					}
-				}
-			}
-		}
-	}
-
-	hints := loadedHints
-	if len(hints) == 0 {
-		hints = fallbackHints
-	}
-	if tpl, src := discoverLocalGGUFTemplate(hints); tpl != "" {
-		return AuditChatTemplate(tpl, src)
-	}
-	return AuditChatTemplate("", "/props,/v1/models")
+func FetchAndAuditBackendTemplate(ctx context.Context, backendURL string, selectedGGUF ...string) TemplateAuditReport {
+base := strings.TrimRight(strings.TrimSpace(backendURL), "/")
+if base == "" || base == "auto" {
+return AuditChatTemplate("", "none")
+}
+chosen := ""
+if len(selectedGGUF) > 0 {
+chosen = strings.TrimSpace(selectedGGUF[0])
+}
+client := &http.Client{Timeout: 3 * time.Second}
+var loadedHints []string
+var fallbackHints []string
+if req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v0/models", nil); err == nil {
+if resp, err := client.Do(req); err == nil {
+body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+resp.Body.Close()
+if resp.StatusCode < 400 {
+var v0Doc struct {
+Data []struct {
+ID    string json:"id"
+Path  string json:"path"
+State string json:"state"
+} json:"data"
+}
+if json.Unmarshal(body, &v0Doc) == nil {
+for _, m := range v0Doc.Data {
+hint := m.Path
+if hint == "" {
+hint = m.ID
+}
+if hint == "" {
+continue
+}
+if strings.EqualFold(m.State, "loaded") {
+loadedHints = append(loadedHints, hint)
+} else {
+fallbackHints = append(fallbackHints, hint)
+}
+}
+}
+}
+}
+}
+for _, ep := range []string{"/props", "/v1/models"} {
+req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+ep, nil)
+if err != nil {
+continue
+}
+resp, err := client.Do(req)
+if err != nil {
+continue
+}
+body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+resp.Body.Close()
+if resp.StatusCode >= 400 {
+continue
+}
+if tpl := extractChatTemplateFromJSON(body); tpl != "" {
+return AuditChatTemplate(tpl, ep)
+}
+if ep == "/v1/models" && len(loadedHints) == 0 && len(fallbackHints) == 0 {
+var modelsDoc struct {
+Data []struct {
+ID string json:"id"
+} json:"data"
+}
+if json.Unmarshal(body, &modelsDoc) == nil {
+for _, m := range modelsDoc.Data {
+if m.ID != "" {
+fallbackHints = append(fallbackHints, m.ID)
+}
+}
+}
+}
+}
+hints := loadedHints
+if len(hints) == 0 {
+hints = fallbackHints
+}
+if tpl, src, sel, cands := discoverLocalGGUFTemplate(hints, chosen); tpl != "" {
+rep := AuditChatTemplate(tpl, src)
+rep.Selected = sel
+if len(cands) > 1 {
+rep.Candidates = cands
+}
+return rep
+}
+return AuditChatTemplate("", "/props,/v1/models")
 }
