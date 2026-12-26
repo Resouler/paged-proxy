@@ -302,7 +302,8 @@ type streamingToolSlot struct {
 }
 
 type StreamingToolLoopTracker struct {
-	slots map[int]*streamingToolSlot
+	slots     map[int]*streamingToolSlot
+	Completed [][2]string
 }
 
 func NewStreamingToolLoopTracker() *StreamingToolLoopTracker {
