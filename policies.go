@@ -169,11 +169,11 @@ func ApplyDynamicOutputRunway(generic map[string]interface{}, promptTokens, attW
 func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) int {
 	diet := cfg.V3Part2.SemanticSchemaDiet
 	rawTools, ok := generic["tools"].([]interface{})
-	if !ok || !diet.Enabled || len(rawTools) <= diet.MaxToolsPerTurn {
+	if !ok || !diet.Enabled || diet.MaxToolsPerTurn <= 0 || len(rawTools) <= diet.MaxToolsPerTurn {
 		return 0
 	}
 
-	keepSet := map[string]bool{
+	builtinSet := map[string]bool{
 		"read":            true,
 		"write":           true,
 		"edit":            true,
@@ -192,10 +192,19 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 		"tool_search":     true,
 		"todowrite":       true,
 		"todoread":        true,
+		"patch":           true,
+		"apply_patch":     true,
+		"read_file":       true,
+		"write_to_file":   true,
+		"replace_in_file": true,
+	}
+	explicitSet := map[string]bool{
 		"paged_scan_file": true,
 	}
 	for _, name := range diet.AlwaysKeepTools {
-		keepSet[strings.ToLower(strings.TrimSpace(name))] = true
+		if clean := strings.ToLower(strings.TrimSpace(name)); clean != "" {
+			explicitSet[clean] = true
+		}
 	}
 
 	var qBuf strings.Builder
@@ -221,20 +230,28 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 	}
 
 	type scoredTool struct {
-		raw   interface{}
-		name  string
-		keep  bool
-		score int
-		chars int
+		raw      interface{}
+		name     string
+		priority int // 2 = explicit, 1 = builtin coding tool, 0 = other
+		score    int
+		chars    int
 	}
-	var list []scoredTool
+	list := make([]scoredTool, 0, len(rawTools))
+	explicitCount := 0
 	for _, t := range rawTools {
 		rawBytes, _ := json.Marshal(t)
 		m, _ := t.(map[string]interface{})
 		fn, _ := m["function"].(map[string]interface{})
 		name, _ := fn["name"].(string)
 		desc, _ := fn["description"].(string)
-		always := keepSet[strings.ToLower(name)]
+		ln := strings.ToLower(strings.TrimSpace(name))
+		prio := 0
+		if explicitSet[ln] {
+			prio = 2
+			explicitCount++
+		} else if builtinSet[ln] {
+			prio = 1
+		}
 		score := 0
 		toolTokens := strings.FieldsFunc(strings.ToLower(name+" "+desc), func(r rune) bool {
 			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
@@ -244,20 +261,24 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 				score++
 			}
 		}
-		list = append(list, scoredTool{raw: t, name: name, keep: always, score: score, chars: len(rawBytes)})
+		list = append(list, scoredTool{raw: t, name: name, priority: prio, score: score, chars: len(rawBytes)})
 	}
 
 	sort.SliceStable(list, func(i, j int) bool {
-		if list[i].keep != list[j].keep {
-			return list[i].keep
+		if list[i].priority != list[j].priority {
+			return list[i].priority > list[j].priority
 		}
 		return list[i].score > list[j].score
 	})
 
-	kept := make([]interface{}, 0, diet.MaxToolsPerTurn)
+	limit := diet.MaxToolsPerTurn
+	if explicitCount > limit {
+		limit = explicitCount
+	}
+	kept := make([]interface{}, 0, limit)
 	prunedChars := 0
 	for i, item := range list {
-		if i < diet.MaxToolsPerTurn || item.keep {
+		if i < limit {
 			kept = append(kept, item.raw)
 		} else {
 			prunedChars += item.chars
@@ -323,17 +344,52 @@ type streamingToolSlot struct {
 
 type StreamingToolLoopTracker struct {
 	slots           map[int]*streamingToolSlot
+	passSeenTools   map[string]bool
 	Completed       [][2]string
 	CompletedWithID [][3]string
 }
 
 func NewStreamingToolLoopTracker() *StreamingToolLoopTracker {
-	return &StreamingToolLoopTracker{slots: make(map[int]*streamingToolSlot)}
+	return &StreamingToolLoopTracker{
+		slots:         make(map[int]*streamingToolSlot),
+		passSeenTools: make(map[string]bool),
+	}
+}
+
+func (st *StreamingToolLoopTracker) ResetPass() {
+	st.slots = make(map[int]*streamingToolSlot)
+	st.passSeenTools = make(map[string]bool)
 }
 
 func (st *StreamingToolLoopTracker) IsSlotToolName(idx int, target string) bool {
 	if slot, ok := st.slots[idx]; ok {
 		return slot.name == target
+	}
+	return false
+}
+
+func (st *StreamingToolLoopTracker) SawToolInPass(target string) bool {
+	if st.passSeenTools[target] {
+		return true
+	}
+	for _, slot := range st.slots {
+		if slot.name == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *StreamingToolLoopTracker) SawNonTargetToolInPass(target string) bool {
+	for name := range st.passSeenTools {
+		if name != "" && name != target {
+			return true
+		}
+	}
+	for _, slot := range st.slots {
+		if slot.name != "" && slot.name != target {
+			return true
+		}
 	}
 	return false
 }
@@ -369,6 +425,7 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 		}
 		if tc.Function.Name != "" {
 			slot.name = tc.Function.Name
+			st.passSeenTools[slot.name] = true
 		}
 		if tc.Function.Arguments != "" {
 			slot.args.WriteString(tc.Function.Arguments)
@@ -411,6 +468,74 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 		st.slots = make(map[int]*streamingToolSlot)
 	}
 	return false, ""
+}
+
+func (st *StreamingToolLoopTracker) FilterChunkForTool(chunkJSON, targetTool string) (filteredChunk string, suppressChunk bool, isToolCallsFinish bool) {
+	var doc map[string]interface{}
+	if json.Unmarshal([]byte(chunkJSON), &doc) != nil {
+		return "", false, false
+	}
+	choices, ok := doc["choices"].([]interface{})
+	if !ok || len(choices) == 0 {
+		return "", false, false
+	}
+	ch0, ok := choices[0].(map[string]interface{})
+	if !ok {
+		return "", false, false
+	}
+	if fr, _ := ch0["finish_reason"].(string); fr == "tool_calls" {
+		isToolCallsFinish = true
+	}
+	delta, _ := ch0["delta"].(map[string]interface{})
+	if delta != nil {
+		if rawTCs, ok := delta["tool_calls"].([]interface{}); ok && len(rawTCs) > 0 {
+			var keptTCs []interface{}
+			removedTarget := false
+			for _, rawTC := range rawTCs {
+				tcMap, ok := rawTC.(map[string]interface{})
+				if !ok {
+					keptTCs = append(keptTCs, rawTC)
+					continue
+				}
+				idx := 0
+				if idxF, ok := tcMap["index"].(float64); ok {
+					idx = int(idxF)
+				}
+				tName := ""
+				if fn, ok := tcMap["function"].(map[string]interface{}); ok {
+					tName, _ = fn["name"].(string)
+				}
+				if tName == targetTool || st.IsSlotToolName(idx, targetTool) {
+					removedTarget = true
+					continue
+				}
+				keptTCs = append(keptTCs, rawTC)
+			}
+			if removedTarget {
+				content, _ := delta["content"].(string)
+				reasoning, _ := delta["reasoning_content"].(string)
+				if len(keptTCs) == 0 && content == "" && reasoning == "" && !isToolCallsFinish {
+					return "", true, false
+				}
+				if len(keptTCs) == 0 {
+					delete(delta, "tool_calls")
+				} else {
+					delta["tool_calls"] = keptTCs
+				}
+				if isToolCallsFinish && st.SawToolInPass(targetTool) && !st.SawNonTargetToolInPass(targetTool) && content == "" && reasoning == "" {
+					return "", true, true
+				}
+				out, err := json.Marshal(doc)
+				if err == nil {
+					return string(out), false, isToolCallsFinish
+				}
+			}
+		}
+	}
+	if isToolCallsFinish && st.SawToolInPass(targetTool) && !st.SawNonTargetToolInPass(targetTool) {
+		return "", true, true
+	}
+	return "", false, isToolCallsFinish
 }
 
 // --- Outgoing Tool-Call JSON Auto-Repair & XML <-> JSON Tool Bridge ---
@@ -471,7 +596,7 @@ func RepairJSONString(raw string) string {
 		}
 		sb.WriteByte(ch)
 	}
-	
+
 	if inStr {
 		sb.WriteByte('"')
 	}
@@ -508,7 +633,6 @@ func RepairJSONString(raw string) string {
 		noTrail.WriteByte(ch)
 	}
 	s = noTrail.String()
-
 
 	// Balance missing closing braces/brackets.
 	var stack []byte
@@ -629,7 +753,6 @@ func ParseXMLToolCalls(content string) ([]interface{}, string) {
 	}
 	return calls, strings.TrimSpace(rem.String())
 }
-
 
 func FormatToolCallsToXML(toolCalls []interface{}) string {
 	var sb strings.Builder

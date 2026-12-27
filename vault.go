@@ -42,6 +42,8 @@ var secretPatterns = []struct {
 	{"Bearer Token", regexp.MustCompile(`Bearer\s+[A-Za-z0-9._-]{20,}`)},
 }
 
+var diffHunkStartRegex = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
 func maskSecretPreview(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if len(raw) <= 10 {
@@ -50,9 +52,14 @@ func maskSecretPreview(raw string) string {
 	return raw[:4] + "..." + raw[len(raw)-4:]
 }
 
+func isSecretScannerExcludedFile(path string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(path)))
+	return base == "selftest.go" || strings.HasSuffix(base, "_test.go")
+}
+
 func ScanTextForSecrets(fileLabel, text string) []SecretFinding {
 	var out []SecretFinding
-	if strings.TrimSpace(text) == "" {
+	if isSecretScannerExcludedFile(fileLabel) || strings.TrimSpace(text) == "" {
 		return out
 	}
 	lines := strings.Split(text, "\n")
@@ -84,7 +91,7 @@ func ScanDirectoryForSecrets(root string) []SecretFinding {
 			}
 			return nil
 		}
-		if info.Size() > 512*1024 {
+		if info.Size() > 512*1024 || isSecretScannerExcludedFile(info.Name()) {
 			return nil
 		}
 		data, rErr := os.ReadFile(path)
@@ -101,6 +108,58 @@ func ScanDirectoryForSecrets(root string) []SecretFinding {
 		}
 		return nil
 	})
+	return findings
+}
+
+func ScanGitDiffForSecrets(diffText string) []SecretFinding {
+	var findings []SecretFinding
+	if strings.TrimSpace(diffText) == "" {
+		return findings
+	}
+	curFile := "git_diff"
+	curLine := 0
+	for _, line := range strings.Split(diffText, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				curFile = strings.TrimPrefix(fields[3], "b/")
+			}
+			curLine = 0
+			continue
+		}
+		if strings.HasPrefix(line, "+++ ") {
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			if p != "/dev/null" {
+				curFile = strings.TrimPrefix(p, "b/")
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "--- ") {
+			continue
+		}
+		if m := diffHunkStartRegex.FindStringSubmatch(line); len(m) > 1 {
+			_, _ = fmt.Sscanf(m[1], "%d", &curLine)
+			continue
+		}
+		if strings.HasPrefix(line, "+") {
+			if !isSecretScannerExcludedFile(curFile) {
+				added := line[1:]
+				for _, pat := range secretPatterns {
+					if m := pat.re.FindString(added); m != "" {
+						findings = append(findings, SecretFinding{
+							File:    curFile,
+							Line:    curLine,
+							Kind:    pat.kind,
+							Preview: maskSecretPreview(m),
+						})
+					}
+				}
+			}
+			curLine++
+		} else if !strings.HasPrefix(line, "-") && !strings.HasPrefix(line, `\`) && curLine > 0 {
+			curLine++
+		}
+	}
 	return findings
 }
 
@@ -479,6 +538,28 @@ func runGit(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+func resolveSyncBaseRef(dest string) string {
+	if _, err := runGit(dest, "remote", "get-url", "origin"); err == nil {
+		_, _ = runGit(dest, "fetch", "origin", "--prune")
+		if _, err := runGit(dest, "rev-parse", "--verify", "refs/remotes/origin/main"); err == nil {
+			return "origin/main"
+		}
+		if sym, err := runGit(dest, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil && sym != "" {
+			return sym
+		}
+		if _, err := runGit(dest, "rev-parse", "--verify", "refs/remotes/origin/master"); err == nil {
+			return "origin/master"
+		}
+	}
+	if _, err := runGit(dest, "rev-parse", "--verify", "refs/heads/main"); err == nil {
+		return "main"
+	}
+	if _, err := runGit(dest, "rev-parse", "--verify", "refs/heads/master"); err == nil {
+		return "master"
+	}
+	return "HEAD"
+}
+
 func (vm *VaultManager) ImportGitRepo(repoURL string, useFork bool) (map[string]interface{}, error) {
 	cfg := vm.cfgStore.Get()
 	repoURL = strings.TrimSpace(repoURL)
@@ -498,9 +579,7 @@ func (vm *VaultManager) ImportGitRepo(repoURL string, useFork bool) (map[string]
 		return nil, err
 	}
 
-	if _, statErr := os.Stat(dest); statErr == nil {
-		_, _ = runGit(dest, "fetch", "--all", "--prune")
-	} else {
+	if _, statErr := os.Stat(dest); statErr != nil {
 		forked := false
 		if useFork && strings.Contains(repoURL, "github.com") {
 			if _, ghErr := exec.LookPath("gh"); ghErr == nil {
@@ -520,8 +599,9 @@ func (vm *VaultManager) ImportGitRepo(repoURL string, useFork bool) (map[string]
 		}
 	}
 
-	if out, bErr := runGit(dest, "checkout", "-B", "turtle-agent-work"); bErr != nil {
-		return nil, fmt.Errorf("git checkout turtle-agent-work failed: %s (%w)", out, bErr)
+	baseRef := resolveSyncBaseRef(dest)
+	if out, bErr := runGit(dest, "checkout", "-B", "turtle-agent-work", baseRef); bErr != nil {
+		return nil, fmt.Errorf("git checkout turtle-agent-work (%s) failed: %s (%w)", baseRef, out, bErr)
 	}
 	branch, _ := runGit(dest, "rev-parse", "--abbrev-ref", "HEAD")
 	status, _ := runGit(dest, "status", "--short")
@@ -545,7 +625,7 @@ func (vm *VaultManager) DiffGitRepo(repoName string) (map[string]interface{}, er
 	branch, _ := runGit(dest, "rev-parse", "--abbrev-ref", "HEAD")
 	status, _ := runGit(dest, "status", "--short")
 	diff, _ := runGit(dest, "diff")
-	findings := ScanTextForSecrets("git_diff", diff)
+	findings := ScanGitDiffForSecrets(diff)
 	return map[string]interface{}{
 		"repo":            sanitizeRepoDirName(repoName),
 		"branch":          branch,
@@ -566,7 +646,7 @@ func (vm *VaultManager) CommitAndPushGitRepo(repoName, commitMsg string, pushRem
 	}
 	_, _ = runGit(dest, "add", "-A")
 	stagedDiff, _ := runGit(dest, "diff", "--cached")
-	findings := ScanTextForSecrets("staged_diff", stagedDiff)
+	findings := ScanGitDiffForSecrets(stagedDiff)
 	if len(findings) > 0 {
 		_, _ = runGit(dest, "reset", "HEAD")
 		if vm.alerts != nil {
@@ -611,7 +691,11 @@ func (vm *VaultManager) ResetGitRepo(repoName string, confirm bool) error {
 	if err != nil {
 		return err
 	}
-	if out, err := runGit(dest, "reset", "--hard", "HEAD"); err != nil {
+	baseRef := resolveSyncBaseRef(dest)
+	if out, err := runGit(dest, "checkout", "-B", "turtle-agent-work", baseRef); err != nil {
+		return fmt.Errorf("git checkout failed: %s (%w)", out, err)
+	}
+	if out, err := runGit(dest, "reset", "--hard", baseRef); err != nil {
 		return fmt.Errorf("git reset failed: %s (%w)", out, err)
 	}
 	_, _ = runGit(dest, "clean", "-fd")

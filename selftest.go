@@ -882,7 +882,6 @@ func runBuiltInSelfTest() error {
 			}
 			return nil
 		}},
-	
 		{"24_v312_streaming_paged_scan_and_tool_whitelist", func() error {
 			// 1. Verify core coding tools stay pinned while bulky mcp__* tools are pruned.
 			var dietCfg ProxyConfig
@@ -907,7 +906,11 @@ func runBuiltInSelfTest() error {
 			}
 			ApplySemanticSchemaDiet(gen, dietCfg)
 			keptNames := map[string]bool{}
-			for _, item := range gen["tools"].([]interface{}) {
+			keptTools := gen["tools"].([]interface{})
+			if len(keptTools) > dietCfg.V3Part2.SemanticSchemaDiet.MaxToolsPerTurn {
+				return fmt.Errorf("expected kept tools <= %d, got %d", dietCfg.V3Part2.SemanticSchemaDiet.MaxToolsPerTurn, len(keptTools))
+			}
+			for _, item := range keptTools {
 				if m, ok := item.(map[string]interface{}); ok {
 					if fn, ok := m["function"].(map[string]interface{}); ok {
 						if n, ok := fn["name"].(string); ok {
@@ -959,8 +962,152 @@ func runBuiltInSelfTest() error {
 			}
 			return nil
 		}},
+		{"25_v313_early_sse_keepalive_headers", func() error {
+			slowUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					writeJSON(w, 200, map[string]string{"status": "ok"})
+					return
+				}
+				if r.URL.Path == "/v1/chat/completions" {
+					time.Sleep(650 * time.Millisecond)
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SLOW_PREFILL_OK\"}}]}\n\n")
+					_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+					_, _ = io.WriteString(w, "data: [DONE]\n\n")
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer slowUpstream.Close()
 
-}
+			cfgSlow := defaultConfig()
+			cfgSlow.Backend = slowUpstream.URL
+			cfgSlow.Backends = []string{slowUpstream.URL}
+			cfgSlow.V3Part2.PagesDir = filepath.Join(tmpDir, "pages_slow")
+			cfgSlow.V3Part2.StatsFile = filepath.Join(tmpDir, "stats_slow.json")
+			cfgSlow.TimeoutSeconds = 10
+
+			csSlow := NewConfigStore(filepath.Join(tmpDir, "config_slow.json"))
+			if err := csSlow.Save(cfgSlow); err != nil {
+				return err
+			}
+			pmSlow := NewPageManager(cfgSlow.V3Part2.PagesDir)
+			ssSlow := NewStatsStore(cfgSlow.V3Part2.StatsFile)
+			wdSlow := NewWatchdog(csSlow, NewLogRing(50))
+			srvSlow := NewProxyServer(csSlow, pmSlow, ssSlow, wdSlow)
+			proxySlow := httptest.NewServer(srvSlow.Routes())
+			defer proxySlow.Close()
+
+			reqBody, _ := json.Marshal(map[string]interface{}{
+				"model":    "bonsai",
+				"stream":   true,
+				"tools":    []interface{}{map[string]interface{}{"type": "function", "function": map[string]string{"name": "read"}}},
+				"messages": []map[string]string{{"role": "user", "content": "slow prefill check"}},
+			})
+
+			t0 := time.Now()
+			resp, err := http.Post(proxySlow.URL+"/v1/chat/completions", "application/json", bytes.NewReader(reqBody))
+			if err != nil {
+				return fmt.Errorf("POST failed: %w", err)
+			}
+			defer resp.Body.Close()
+			headerWait := time.Since(t0)
+
+			if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+				return fmt.Errorf("unexpected status/content-type: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+			}
+			if headerWait >= 300*time.Millisecond {
+				return fmt.Errorf("SSE response headers blocked on slow upstream prefill (%v >= 300ms)", headerWait)
+			}
+
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(string(raw), "SLOW_PREFILL_OK") || !strings.Contains(string(raw), "data: [DONE]") {
+				return fmt.Errorf("incomplete SSE stream after delayed prefill: %s", string(raw))
+			}
+			return nil
+		}},
+		{"26_v313_sandbox_remote_sync_and_selftest_exclusion", func() error {
+			originDir := filepath.Join(tmpDir, "origin_sync.git")
+			seedDir := filepath.Join(tmpDir, "seed_sync")
+
+			if out, err := runGit("", "init", "--bare", originDir); err != nil {
+				return fmt.Errorf("git init bare failed: %s (%w)", out, err)
+			}
+			if out, err := runGit("", "clone", originDir, seedDir); err != nil {
+				return fmt.Errorf("git clone seed failed: %s (%w)", out, err)
+			}
+			_, _ = runGit(seedDir, "config", "user.email", "test@pagedproxy.local")
+			_, _ = runGit(seedDir, "config", "user.name", "TurtleTester")
+			_, _ = runGit(seedDir, "checkout", "-B", "main")
+
+			_ = os.WriteFile(filepath.Join(seedDir, "app.go"), []byte("package main\n// v1\n"), 0644)
+			_ = os.WriteFile(filepath.Join(seedDir, "selftest.go"), []byte("package main\nvar dummy1 = \"sk-testdummy1234567890abcd\"\nvar dummy2 = \"ghp_1234567890abcdefghij1234\"\n"), 0644)
+			_, _ = runGit(seedDir, "add", "-A")
+			if out, err := runGit(seedDir, "commit", "-m", "v1"); err != nil {
+				return fmt.Errorf("commit v1 failed: %s (%w)", out, err)
+			}
+			if out, err := runGit(seedDir, "push", "-u", "origin", "main"); err != nil {
+				return fmt.Errorf("push v1 failed: %s (%w)", out, err)
+			}
+			_, _ = runGit(originDir, "symbolic-ref", "HEAD", "refs/heads/main")
+
+			impRes, err := vaultMgr.ImportGitRepo(originDir, false)
+			if err != nil {
+				return fmt.Errorf("ImportGitRepo failed: %w", err)
+			}
+			if findings, ok := impRes["secret_findings"].([]SecretFinding); ok && len(findings) > 0 {
+				return fmt.Errorf("expected 0 secret findings on selftest.go during import, got %+v", findings)
+			}
+
+			// Advance origin/main to v2.
+			_ = os.WriteFile(filepath.Join(seedDir, "app.go"), []byte("package main\n// v2\n"), 0644)
+			_, _ = runGit(seedDir, "add", "-A")
+			if out, err := runGit(seedDir, "commit", "-m", "v2"); err != nil {
+				return fmt.Errorf("commit v2 failed: %s (%w)", out, err)
+			}
+			if out, err := runGit(seedDir, "push", "origin", "main"); err != nil {
+				return fmt.Errorf("push v2 failed: %s (%w)", out, err)
+			}
+
+			repoName := impRes["repo"].(string)
+			if err := vaultMgr.ResetGitRepo(repoName, true); err != nil {
+				return fmt.Errorf("ResetGitRepo failed: %w", err)
+			}
+			wsRepoPath, _ := impRes["path"].(string)
+			appBytes, err := os.ReadFile(filepath.Join(wsRepoPath, "app.go"))
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(string(appBytes), "// v2") {
+				return fmt.Errorf("ResetGitRepo did not sync origin/main v2; got %q", string(appBytes))
+			}
+
+			// Modify selftest.go in working tree -> DiffGitRepo must exclude dummy tokens.
+			_ = os.WriteFile(filepath.Join(wsRepoPath, "selftest.go"), []byte("package main\nvar dummy3 = \"ghp_1234567890abcdefghij1234\"\n"), 0644)
+			diffClean, err := vaultMgr.DiffGitRepo(repoName)
+			if err != nil {
+				return err
+			}
+			if findings, ok := diffClean["secret_findings"].([]SecretFinding); ok && len(findings) > 0 {
+				return fmt.Errorf("expected selftest.go diff excluded, got %+v", findings)
+			}
+
+			// Modify non-test app.go with a secret -> DiffGitRepo must catch it.
+			_ = os.WriteFile(filepath.Join(wsRepoPath, "app.go"), []byte("package main\nvar leak = \"ghp_1234567890abcdefghij1234\"\n"), 0644)
+			diffDirty, err := vaultMgr.DiffGitRepo(repoName)
+			if err != nil {
+				return err
+			}
+			if findings, ok := diffDirty["secret_findings"].([]SecretFinding); !ok || len(findings) == 0 {
+				return fmt.Errorf("expected real secret in app.go diff to be flagged")
+			}
+			return nil
+		}},
+	}
 
 	totalStart := time.Now()
 	passed := 0

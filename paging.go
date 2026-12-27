@@ -588,11 +588,11 @@ type WorkspaceBrief struct {
 }
 
 type UndoSnapshot struct {
-	ID           string    `json:"id"`
-	FilePath     string    `json:"file_path"`
-	BackupPath   string    `json:"backup_path"`
-	CreatedAt    time.Time `json:"created_at"`
-	SizeBytes    int64     `json:"size_bytes"`
+	ID         string    `json:"id"`
+	FilePath   string    `json:"file_path"`
+	BackupPath string    `json:"backup_path"`
+	CreatedAt  time.Time `json:"created_at"`
+	SizeBytes  int64     `json:"size_bytes"`
 }
 
 type PageManager struct {
@@ -611,7 +611,7 @@ type PageManager struct {
 	page0Hash          string
 	page0Tokens        int
 	activePageID       string
-	activeWorkDir	   string
+	activeWorkDir      string
 	symbols            map[string][]string
 	checkpoints        map[string]KVCheckpoint
 	totalVirtualTokens int
@@ -766,8 +766,13 @@ func extractWorkspaceDir(prefixText string) string {
 }
 
 func (pm *PageManager) resolveWorkPath(filePath string) string {
-	clean := filepath.Clean(strings.TrimSpace(filePath))
-	if filepath.IsAbs(clean) {
+	cleaned := cleanToolPathArg(filePath)
+	if cleaned == "" {
+		return ""
+	}
+	clean := filepath.Clean(cleaned)
+	isWinDriveAbs := len(clean) >= 3 && ((clean[0] >= 'a' && clean[0] <= 'z') || (clean[0] >= 'A' && clean[0] <= 'Z')) && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/')
+	if filepath.IsAbs(clean) || isWinDriveAbs {
 		return clean
 	}
 	pm.mu.RLock()
@@ -797,7 +802,7 @@ func (pm *PageManager) EnsureWorkspacePage0(wsID, prefixText string, cfg ProxyCo
 	}
 
 	pm.mu.Lock()
-		if wd := extractWorkspaceDir(prefixText); wd != "" {
+	if wd := extractWorkspaceDir(prefixText); wd != "" {
 		pm.activeWorkDir = wd
 	}
 	ws, exists := pm.workspaces[wsID]
@@ -1217,7 +1222,7 @@ func bestEffortSlotAction(backend string, slotID int, action, pageID string) {
 
 var sigRegex = regexp.MustCompile(`^(?:export\s+)?(?:async\s+)?(?:func|def|class|struct|type|interface)\s+[A-Za-z_][A-Za-z0-9_]*[^\n{;]*`)
 var errLineRegex = regexp.MustCompile(`(?i)(error:|fail:|panic:|undefined:|traceback|exception|exit status|syntaxerror)`)
-var pathLineRegex = regexp.MustCompile(`([A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|cpp|cc|h|hpp|rs|md|json))`)
+var pathLineRegex = regexp.MustCompile(`((?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|cpp|cc|h|hpp|rs|md|json))`)
 var identRegex = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]{3,}`)
 
 func extractIdentifiers(content string, limit int) []string {
@@ -1300,7 +1305,7 @@ func (pm *PageManager) SpeculativeReadAheadFromThink(text string) {
 	go func() {
 		for _, p := range matches {
 			clean := filepath.Clean(p)
-			if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+			if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") || (len(clean) >= 2 && clean[1] == ':') {
 				continue
 			}
 			info, err := os.Stat(clean)
@@ -1327,6 +1332,9 @@ func (pm *PageManager) SpeculativeReadAheadFromThink(text string) {
 // Pre-Edit File Snapshots & 2-Step Confirmed Undo
 func (pm *PageManager) SnapshotFileForEdit(filePath string) (UndoSnapshot, bool) {
 	clean := pm.resolveWorkPath(filePath)
+	if clean == "" {
+		return UndoSnapshot{}, false
+	}
 	data, err := os.ReadFile(clean)
 	if err != nil {
 		return UndoSnapshot{}, false
@@ -1482,10 +1490,13 @@ func inferToolFilePath(msgs []interface{}, idx int) string {
 		return ""
 	}
 	toolCallID, _ := m["tool_call_id"].(string)
-	for j := idx - 1; j >= 0 && j >= idx-3; j-- {
+	for j := idx - 1; j >= 0 && j >= idx-16; j-- {
 		prev, ok := msgs[j].(map[string]interface{})
 		if !ok {
 			continue
+		}
+		if role, _ := prev["role"].(string); strings.EqualFold(role, "user") {
+			break
 		}
 		if tcs, ok := prev["tool_calls"].([]interface{}); ok {
 			for _, tc := range tcs {
@@ -1499,9 +1510,9 @@ func inferToolFilePath(msgs []interface{}, idx int) string {
 						args, _ := fn["arguments"].(string)
 						if strings.Contains(strings.ToLower(name), "read") || strings.Contains(strings.ToLower(name), "view") || strings.Contains(strings.ToLower(name), "scan") {
 							var parsedArgs map[string]interface{}
-							if json.Unmarshal([]byte(args), &parsedArgs) == nil {
+							if json.Unmarshal([]byte(RepairJSONString(args)), &parsedArgs) == nil {
 								p := ""
-								for _, k := range []string{"filePath", "file_path", "path"} {
+								for _, k := range []string{"filePath", "file_path", "path", "target_file", "TargetFile"} {
 									if v, ok := parsedArgs[k].(string); ok && cleanToolPathArg(v) != "" {
 										p = cleanToolPathArg(v)
 										break
@@ -1743,7 +1754,6 @@ func normalizeSingleLeadingSystem(msgs []interface{}) []interface{} {
 	return append([]interface{}{lead}, rest...)
 }
 
-
 func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines int) (bool, string) {
 	ln := strings.ToLower(toolName)
 	if !strings.Contains(ln, "write") && !strings.Contains(ln, "create") && !strings.Contains(ln, "replace") && !strings.Contains(ln, "edit") {
@@ -1753,14 +1763,13 @@ func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines i
 	if json.Unmarshal([]byte(argsJSON), &args) != nil {
 		return false, ""
 	}
-	filePath, _ := args["filePath"].(string)
-	if filePath == "" {
-		filePath, _ = args["file_path"].(string)
+	filePath := ""
+	for _, k := range []string{"filePath", "file_path", "path", "target_file", "TargetFile"} {
+		if v, ok := args[k].(string); ok && cleanToolPathArg(v) != "" {
+			filePath = cleanToolPathArg(v)
+			break
+		}
 	}
-	if filePath == "" {
-		filePath, _ = args["path"].(string)
-	}
-	filePath = cleanToolPathArg(filePath)
 	if filePath != "" {
 		pm.SnapshotFileForEdit(filePath)
 	}
@@ -1771,7 +1780,11 @@ func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines i
 	if filePath == "" || content == "" {
 		return false, ""
 	}
-	existing, err := os.ReadFile(pm.resolveWorkPath(filePath))
+	resolved := pm.resolveWorkPath(filePath)
+	if resolved == "" {
+		return false, ""
+	}
+	existing, err := os.ReadFile(resolved)
 	if err != nil {
 		return false, ""
 	}
@@ -1808,24 +1821,55 @@ func (pm *PageManager) CheckSymbolCrossCheck(toolName, argsJSON string) (bool, s
 
 func cleanToolPathArg(raw string) string {
 	s := strings.TrimSpace(raw)
-	for len(s) >= 2 && ((strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`)) || (strings.HasPrefix(s, `'`) && strings.HasSuffix(s, `'`))) {
-		s = strings.TrimSpace(s[1 : len(s)-1])
+	s = strings.ReplaceAll(s, `\"`, `"`)
+	s = strings.ReplaceAll(s, `\'`, `'`)
+	for len(s) >= 2 {
+		if (strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`)) ||
+			(strings.HasPrefix(s, `'`) && strings.HasSuffix(s, `'`)) ||
+			(strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`")) {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+			continue
+		}
+		break
 	}
-	return s
+	if len(s) > 2 {
+		unc := strings.HasPrefix(s, `\\`)
+		body := s
+		if unc {
+			body = s[2:]
+		}
+		for strings.Contains(body, `\\`) {
+			body = strings.ReplaceAll(body, `\\`, `\`)
+		}
+		if unc {
+			s = `\\` + body
+		} else {
+			s = body
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 func (pm *PageManager) RunPagedScanTool(cfg ProxyConfig, model, pinnedSys, argsJSON string) string {
 	var args struct {
-		FilePath string `json:"file_path"`
-		AltPath  string `json:"filePath"`
-		Query    string `json:"query"`
+		FilePath   string `json:"file_path"`
+		AltPath    string `json:"filePath"`
+		Path       string `json:"path"`
+		TargetFile string `json:"target_file"`
+		Query      string `json:"query"`
 	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if err := json.Unmarshal([]byte(RepairJSONString(argsJSON)), &args); err != nil {
 		return "Error: paged_scan_file requires JSON arguments {\"file_path\": \"...\", \"query\": \"...\"}"
 	}
 	rawPath := cleanToolPathArg(args.FilePath)
 	if rawPath == "" {
 		rawPath = cleanToolPathArg(args.AltPath)
+	}
+	if rawPath == "" {
+		rawPath = cleanToolPathArg(args.Path)
+	}
+	if rawPath == "" {
+		rawPath = cleanToolPathArg(args.TargetFile)
 	}
 	if rawPath == "" {
 		return "Error: paged_scan_file requires a non-empty file_path"

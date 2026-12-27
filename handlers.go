@@ -935,7 +935,6 @@ func (s *ProxyServer) handleAutoConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-
 func (s *ProxyServer) handleInspectTemplate(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 	be := strings.TrimSpace(r.URL.Query().Get("backend"))
@@ -967,7 +966,7 @@ func (s *ProxyServer) handleRootOrProxy(w http.ResponseWriter, r *http.Request) 
 		s.handleDashboard(w, r)
 		return
 	}
-	if r.URL.Path == "/v1/chat/completions" && r.Method == http.MethodPost {
+	if (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/chat/completions") && r.Method == http.MethodPost {
 		s.handleChatCompletions(w, r)
 		return
 	}
@@ -1044,6 +1043,101 @@ func injectVirtualPagedScanTool(generic map[string]interface{}) {
 	generic["tools"] = append(existing, virtualTool)
 }
 
+func stripVirtualToolFromGeneric(generic map[string]interface{}, name string) {
+	rawTools, ok := generic["tools"].([]interface{})
+	if !ok {
+		return
+	}
+	kept := make([]interface{}, 0, len(rawTools))
+	for _, item := range rawTools {
+		if m, ok := item.(map[string]interface{}); ok {
+			if fn, ok := m["function"].(map[string]interface{}); ok && fn["name"] == name {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	generic["tools"] = kept
+}
+
+func startSSEStream(w http.ResponseWriter) http.Flusher {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return flusher
+}
+
+func writeSSEKeepalive(w http.ResponseWriter, flusher http.Flusher) {
+	_, _ = io.WriteString(w, ": keepalive\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func writeSSEAbort(w http.ResponseWriter, flusher http.Flusher, model, msg string) {
+	emitSSEDelta(w, flusher, model, msg)
+	emitSSEFinish(w, flusher, model)
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func runWithSSEKeepalive(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, sseStarted bool, fn func() error) error {
+	if !sseStarted {
+		return fn()
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- fn()
+	}()
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-errCh:
+			return err
+		case <-ticker.C:
+			writeSSEKeepalive(w, flusher)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func doRequestWithSSEKeepalive(ctx context.Context, client *http.Client, req *http.Request, w http.ResponseWriter, flusher http.Flusher, sseStarted bool) (*http.Response, error) {
+	if !sseStarted {
+		return client.Do(req)
+	}
+	type respResult struct {
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan respResult, 1)
+	go func() {
+		r, e := client.Do(req)
+		ch <- respResult{resp: r, err: e}
+	}()
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case res := <-ch:
+			return res.resp, res.err
+		case <-ticker.C:
+			writeSSEKeepalive(w, flusher)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 	bodyBytes, err := io.ReadAll(r.Body)
@@ -1081,14 +1175,36 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := s.wd.EnsureAwake(r.Context()); err != nil {
+	var flusher http.Flusher
+	sseStarted := false
+	if parsed.Stream {
+		flusher = startSSEStream(w)
+		sseStarted = true
+	}
+
+	if err := runWithSSEKeepalive(r.Context(), w, flusher, sseStarted, func() error {
+		return s.wd.EnsureAwake(r.Context())
+	}); err != nil {
+		if sseStarted {
+			writeSSEAbort(w, flusher, parsed.Model, "\n[paged-proxy wake failed: "+err.Error()+"]")
+			return
+		}
 		http.Error(w, "wake failed: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 
 	q := s.queueForBackend(beURL)
-	if !q.Acquire(r.Context()) {
-		http.Error(w, "request cancelled while queued", http.StatusRequestTimeout)
+	if err := runWithSSEKeepalive(r.Context(), w, flusher, sseStarted, func() error {
+		if !q.Acquire(r.Context()) {
+			return fmt.Errorf("request cancelled while queued")
+		}
+		return nil
+	}); err != nil {
+		if sseStarted {
+			writeSSEAbort(w, flusher, parsed.Model, "\n[paged-proxy queue error: "+err.Error()+"]")
+			return
+		}
+		http.Error(w, err.Error(), http.StatusRequestTimeout)
 		return
 	}
 
@@ -1115,16 +1231,16 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 	if isAgent {
 		s.activeMode.Store("agent")
 		s.reqAgent.Add(1)
-		s.handleAgentChat(w, r.WithContext(genCtx), cfg, beURL, fallbackURL, apiKey, prof, wsSessionID, generic, parsed, turnStart)
+		s.handleAgentChat(w, flusher, sseStarted, r.WithContext(genCtx), cfg, beURL, fallbackURL, apiKey, prof, wsSessionID, generic, parsed, turnStart)
 		return
 	}
 
 	s.activeMode.Store("map_reduce")
 	s.reqMapReduce.Add(1)
-	s.handleMapReduceChat(w, r.WithContext(genCtx), cfg, beURL, fallbackURL, apiKey, generic, parsed, turnStart)
+	s.handleMapReduceChat(w, flusher, sseStarted, r.WithContext(genCtx), cfg, beURL, fallbackURL, apiKey, generic, parsed, turnStart)
 }
 
-func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, beURL, fallbackURL, apiKey string, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
+func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, flusher http.Flusher, sseStarted bool, r *http.Request, cfg ProxyConfig, beURL, fallbackURL, apiKey string, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
 	s.setPhase("Prefilling", parsed.Model, beURL, 0)
 	pinnedSys := extractPinnedSystem(parsed.Messages, cfg.MaxPinnedChars)
 	effPageChars := effectivePageBudget(cfg.PageChars, len(pinnedSys))
@@ -1146,7 +1262,11 @@ func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request
 			targetIndices := selectRelevantPages(allPages, question, cfg.MaxHitPages)
 			cfgForSweep := cfg
 			cfgForSweep.Backend = beURL
-			hits, _ := sweepPagesConcurrent(cfgForSweep, s.pm, parsed.Model, pinnedSys, allPages, targetIndices, question)
+			var hits []string
+			_ = runWithSSEKeepalive(r.Context(), w, flusher, sseStarted, func() error {
+				hits, _ = sweepPagesConcurrent(cfgForSweep, s.pm, parsed.Model, pinnedSys, allPages, targetIndices, question)
+				return nil
+			})
 			if len(hits) > 0 {
 				merged := cfg.MergePromptPrefix + "\n\n" + strings.Join(hits, "\n\n") + "\n\nUser Question: " + question
 				if lastMsg, ok := msgs[lastIdx].(map[string]interface{}); ok {
@@ -1166,10 +1286,70 @@ func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request
 	out, _ := json.Marshal(generic)
 	s.setPhase("Writing", parsed.Model, beURL, 0)
 	s.stats.Record(uint64(len(out)/3), 0.25, 64, time.Since(turnStart).Seconds(), 0, false, false, false)
+	if sseStarted {
+		s.forwardSSEStreamWithKeepalive(w, flusher, r.Context(), cfg, beURL, fallbackURL, apiKey, parsed.Model, out)
+		return
+	}
 	s.forwardRawWithFallback(w, r, beURL, fallbackURL, apiKey, out)
 }
 
-func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, beURL, fallbackURL, apiKey string, prof ModelProfile, wsSessionID string, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
+func (s *ProxyServer) forwardSSEStreamWithKeepalive(w http.ResponseWriter, flusher http.Flusher, ctx context.Context, cfg ProxyConfig, primary, fallback, apiKey, model string, body []byte) {
+	hdrTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+	if hdrTimeout <= 0 {
+		hdrTimeout = 300 * time.Second
+	}
+	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: hdrTimeout}}
+
+	doPost := func(base string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/chat/completions", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		return doRequestWithSSEKeepalive(ctx, client, req, w, flusher, true)
+	}
+
+	resp, err := doPost(primary)
+	if (err != nil || resp.StatusCode >= 500) && fallback != "" {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		resp, err = doPost(fallback)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			writeSSEAbort(w, flusher, model, fmt.Sprintf("\n[paged-proxy stream error: %v]", err))
+		}
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		writeSSEAbort(w, flusher, model, fmt.Sprintf("\n[paged-proxy backend HTTP %d: %s]", resp.StatusCode, strings.TrimSpace(string(errBody))))
+		return
+	}
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, rErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			_, _ = io.WriteString(w, line)
+			if flusher != nil && strings.TrimSpace(line) == "" {
+				flusher.Flush()
+			}
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flusher, sseStarted bool, r *http.Request, cfg ProxyConfig, beURL, fallbackURL, apiKey string, prof ModelProfile, wsSessionID string, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
 	s.setPhase("Prefilling", parsed.Model, beURL, 0)
 	if cfg.AgentMode.ExposePagedScanTool {
 		injectVirtualPagedScanTool(generic)
@@ -1233,7 +1413,7 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 	}
 
 	if parsed.Stream {
-		broke := s.streamAgentWithNudge(w, r.Context(), cfg, beURL, apiKey, generic, parsed.Model, pinnedSys)
+		broke := s.streamAgentWithNudge(w, flusher, sseStarted, r.Context(), cfg, beURL, apiKey, generic, parsed.Model, pinnedSys)
 		s.stats.Record(uint64(promptToks), 0.24, 64, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, broke)
 		if len(parsed.Messages) >= 6 && !broke {
 			go s.alerts.Dispatch("on_task_complete", "Agent Run Complete", fmt.Sprintf("Model %s finished multi-turn task in %.1fs", parsed.Model, time.Since(turnStart).Seconds()))
@@ -1337,52 +1517,18 @@ func sanitizeOutboundGeneric(generic map[string]interface{}) {
 	}
 }
 
-func sseChunkContainsOnlyTool(chunkJSON, targetTool string, tracker *StreamingToolLoopTracker) (hasTarget bool, suppressChunk bool) {
-	var parsed struct {
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Delta        struct {
-				Content   string `json:"content"`
-				Reasoning string `json:"reasoning_content"`
-				ToolCalls []struct {
-					Index    int `json:"index"`
-					Function struct {
-						Name string `json:"name"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
+func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, flusher http.Flusher, sseStarted bool, ctx context.Context, cfg ProxyConfig, beURL, apiKey string, generic map[string]interface{}, model, pinnedSys string) bool {
+	if !sseStarted {
+		flusher = startSSEStream(w)
 	}
-	if json.Unmarshal([]byte(chunkJSON), &parsed) != nil || len(parsed.Choices) == 0 {
-		return false, false
-	}
-	ch := parsed.Choices[0]
-	if len(ch.Delta.ToolCalls) > 0 {
-		allTarget := true
-		for _, tc := range ch.Delta.ToolCalls {
-			if tc.Function.Name == targetTool || tracker.IsSlotToolName(tc.Index, targetTool) {
-				hasTarget = true
-			} else {
-				allTarget = false
-			}
-		}
-		if hasTarget && allTarget && ch.Delta.Content == "" {
-			return true, true
-		}
-	}
-	if ch.FinishReason == "tool_calls" && tracker.IsSlotToolName(0, targetTool) {
-		return true, true
-	}
-	return hasTarget, false
-}
 
-func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Context, cfg ProxyConfig, beURL, apiKey string, generic map[string]interface{}, model, pinnedSys string) bool {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	flusher, _ := w.(http.Flusher)
-
-	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
+	hdrTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+	if hdrTimeout <= 0 {
+		hdrTimeout = 300 * time.Second
+	}
+	client := &http.Client{
+		Transport: &http.Transport{ResponseHeaderTimeout: hdrTimeout},
+	}
 	pivotCue := "\nWait—step back and check a completely different assumption before continuing:\n"
 	accumulated := ""
 	var thinkWords []string
@@ -1397,6 +1543,10 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 		if ctx.Err() != nil {
 			return nudged
 		}
+		if internalToolRounds >= 3 {
+			stripVirtualToolFromGeneric(generic, "paged_scan_file")
+		}
+		streamToolTracker.ResetPass()
 		sanitizeOutboundGeneric(generic)
 		payload, _ := json.Marshal(generic)
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, beURL+"/v1/chat/completions", bytes.NewReader(payload))
@@ -1407,7 +1557,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 		if apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
-		resp, err := client.Do(req)
+		resp, err := doRequestWithSSEKeepalive(ctx, client, req, w, flusher, true)
 		if err != nil {
 			if ctx.Err() == nil {
 				emitSSEDelta(w, flusher, model, fmt.Sprintf("\n[paged-proxy stream error: %v]", err))
@@ -1418,7 +1568,6 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 		reader := bufio.NewReader(resp.Body)
 		needNudge := false
 		didInternalTool := false
-		sawPagedScanInPass := false
 		inThink := false
 		for {
 			if ctx.Err() != nil {
@@ -1453,12 +1602,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 					if cfg.V3Part2.LoopBreaker.Enabled && tripped {
 						resp.Body.Close()
 						go s.alerts.Dispatch("on_blocked_or_loop", "Streaming Tool Loop Aborted", hint)
-						emitSSEDelta(w, flusher, model, "\n"+hint)
-						emitSSEFinish(w, flusher, model)
-						_, _ = io.WriteString(w, "data: [DONE]\n\n")
-						if flusher != nil {
-							flusher.Flush()
-						}
+						writeSSEAbort(w, flusher, model, "\n"+hint)
 						return true
 					}
 					for len(streamToolTracker.Completed) > 0 {
@@ -1467,10 +1611,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 						s.pm.CheckFullWriteGuard(tc[0], tc[1], cfg.MaxFullWriteLines)
 					}
 
-					hasPagedScan, suppressChunk := sseChunkContainsOnlyTool(chunkStr, "paged_scan_file", streamToolTracker)
-					if hasPagedScan {
-						sawPagedScanInPass = true
-					}
+					filteredChunk, suppressChunk, isToolCallsFinish := streamToolTracker.FilterChunkForTool(chunkStr, "paged_scan_file")
 
 					for len(streamToolTracker.CompletedWithID) > 0 {
 						tc := streamToolTracker.CompletedWithID[0]
@@ -1479,7 +1620,11 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 							cfgScan := cfg
 							cfgScan.Backend = beURL
 							s.setPhase("Scanning", model, beURL, tps)
-							scanOut := s.pm.RunPagedScanTool(cfgScan, model, pinnedSys, tc[1])
+							var scanOut string
+							_ = runWithSSEKeepalive(ctx, w, flusher, true, func() error {
+								scanOut = s.pm.RunPagedScanTool(cfgScan, model, pinnedSys, tc[1])
+								return nil
+							})
 							msgs, _ := generic["messages"].([]interface{})
 							msgs = append(msgs,
 								map[string]interface{}{
@@ -1508,11 +1653,15 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 						}
 					}
 
-					if suppressChunk || (sawPagedScanInPass && strings.Contains(chunkStr, `"finish_reason":"tool_calls"`)) {
-						if didInternalTool && strings.Contains(chunkStr, `"finish_reason":"tool_calls"`) {
+					if suppressChunk {
+						if didInternalTool && isToolCallsFinish {
 							break
 						}
 						continue
+					}
+					if filteredChunk != "" {
+						chunkStr = filteredChunk
+						line = "data: " + filteredChunk + "\n"
 					}
 
 					deltaTxt, isReason := extractSSEDelta(chunkStr)
@@ -1669,7 +1818,6 @@ func (s *ProxyServer) writeShortCircuitResponse(w http.ResponseWriter, parsed Ch
 		"choices": []map[string]interface{}{{"index": 0, "finish_reason": "stop", "message": map[string]interface{}{"role": "assistant", "content": text}}},
 	})
 }
-
 
 func (s *ProxyServer) forwardRaw(w http.ResponseWriter, r *http.Request, backend, apiKey string, body []byte) {
 	target, err := url.Parse(backend)
