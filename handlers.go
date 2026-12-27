@@ -1233,7 +1233,7 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 	}
 
 	if parsed.Stream {
-		broke := s.streamAgentWithNudge(w, r.Context(), cfg, beURL, apiKey, generic, parsed.Model)
+		broke := s.streamAgentWithNudge(w, r.Context(), cfg, beURL, apiKey, generic, parsed.Model, pinnedSys)
 		s.stats.Record(uint64(promptToks), 0.24, 64, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, broke)
 		if len(parsed.Messages) >= 6 && !broke {
 			go s.alerts.Dispatch("on_task_complete", "Agent Run Complete", fmt.Sprintf("Model %s finished multi-turn task in %.1fs", parsed.Model, time.Since(turnStart).Seconds()))
@@ -1337,7 +1337,46 @@ func sanitizeOutboundGeneric(generic map[string]interface{}) {
 	}
 }
 
-func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Context, cfg ProxyConfig, beURL, apiKey string, generic map[string]interface{}, model string) bool {
+func sseChunkContainsOnlyTool(chunkJSON, targetTool string, tracker *StreamingToolLoopTracker) (hasTarget bool, suppressChunk bool) {
+	var parsed struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Delta        struct {
+				Content   string `json:"content"`
+				Reasoning string `json:"reasoning_content"`
+				ToolCalls []struct {
+					Index    int `json:"index"`
+					Function struct {
+						Name string `json:"name"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(chunkJSON), &parsed) != nil || len(parsed.Choices) == 0 {
+		return false, false
+	}
+	ch := parsed.Choices[0]
+	if len(ch.Delta.ToolCalls) > 0 {
+		allTarget := true
+		for _, tc := range ch.Delta.ToolCalls {
+			if tc.Function.Name == targetTool || tracker.IsSlotToolName(tc.Index, targetTool) {
+				hasTarget = true
+			} else {
+				allTarget = false
+			}
+		}
+		if hasTarget && allTarget && ch.Delta.Content == "" {
+			return true, true
+		}
+	}
+	if ch.FinishReason == "tool_calls" && tracker.IsSlotToolName(0, targetTool) {
+		return true, true
+	}
+	return hasTarget, false
+}
+
+func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Context, cfg ProxyConfig, beURL, apiKey string, generic map[string]interface{}, model, pinnedSys string) bool {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -1351,18 +1390,12 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 	streamToolTracker := NewStreamingToolLoopTracker()
 	chunkCount := 0
 	streamStart := time.Now()
+	nudgePasses := 0
+	internalToolRounds := 0
 
-	for pass := 0; pass < 3; pass++ {
+	for nudgePasses < 3 && internalToolRounds < 4 {
 		if ctx.Err() != nil {
 			return nudged
-		}
-		if pass > 0 {
-			msgs, _ := generic["messages"].([]interface{})
-			generic["messages"] = append(msgs, map[string]interface{}{"role": "assistant", "content": accumulated + pivotCue})
-			generic["temperature"] = 0.85
-			accumulated += pivotCue
-			thinkWords = nil
-			emitSSEDelta(w, flusher, model, pivotCue)
 		}
 		sanitizeOutboundGeneric(generic)
 		payload, _ := json.Marshal(generic)
@@ -1384,6 +1417,8 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 
 		reader := bufio.NewReader(resp.Body)
 		needNudge := false
+		didInternalTool := false
+		sawPagedScanInPass := false
 		inThink := false
 		for {
 			if ctx.Err() != nil {
@@ -1395,6 +1430,9 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 				trimmed := strings.TrimSpace(line)
 				if trimmed == "data: [DONE]" {
 					resp.Body.Close()
+					if didInternalTool {
+						break
+					}
 					_, _ = io.WriteString(w, "data: [DONE]\n\n")
 					if flusher != nil {
 						flusher.Flush()
@@ -1410,24 +1448,71 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 						tps = float64(chunkCount) / elapsed
 					}
 
-					// Streaming delta.tool_calls loop breaker.
-					if cfg.V3Part2.LoopBreaker.Enabled {
-						if tripped, hint := streamToolTracker.IngestChunk(chunkStr, s.loopBreaker, cfg.V3Part2.LoopBreaker.MaxIdenticalToolCalls); tripped {
-							resp.Body.Close()
-							go s.alerts.Dispatch("on_blocked_or_loop", "Streaming Tool Loop Aborted", hint)
-							emitSSEDelta(w, flusher, model, "\n"+hint)
-							emitSSEFinish(w, flusher, model)
-							_, _ = io.WriteString(w, "data: [DONE]\n\n")
-							if flusher != nil {
-								flusher.Flush()
-							}
-							return true
+					// Track streaming delta.tool_calls for loop breaking, full-write guard, and server-side paged_scan_file.
+					tripped, hint := streamToolTracker.IngestChunk(chunkStr, s.loopBreaker, cfg.V3Part2.LoopBreaker.MaxIdenticalToolCalls)
+					if cfg.V3Part2.LoopBreaker.Enabled && tripped {
+						resp.Body.Close()
+						go s.alerts.Dispatch("on_blocked_or_loop", "Streaming Tool Loop Aborted", hint)
+						emitSSEDelta(w, flusher, model, "\n"+hint)
+						emitSSEFinish(w, flusher, model)
+						_, _ = io.WriteString(w, "data: [DONE]\n\n")
+						if flusher != nil {
+							flusher.Flush()
 						}
+						return true
 					}
 					for len(streamToolTracker.Completed) > 0 {
 						tc := streamToolTracker.Completed[0]
 						streamToolTracker.Completed = streamToolTracker.Completed[1:]
 						s.pm.CheckFullWriteGuard(tc[0], tc[1], cfg.MaxFullWriteLines)
+					}
+
+					hasPagedScan, suppressChunk := sseChunkContainsOnlyTool(chunkStr, "paged_scan_file", streamToolTracker)
+					if hasPagedScan {
+						sawPagedScanInPass = true
+					}
+
+					for len(streamToolTracker.CompletedWithID) > 0 {
+						tc := streamToolTracker.CompletedWithID[0]
+						streamToolTracker.CompletedWithID = streamToolTracker.CompletedWithID[1:]
+						if tc[0] == "paged_scan_file" {
+							cfgScan := cfg
+							cfgScan.Backend = beURL
+							s.setPhase("Scanning", model, beURL, tps)
+							scanOut := s.pm.RunPagedScanTool(cfgScan, model, pinnedSys, tc[1])
+							msgs, _ := generic["messages"].([]interface{})
+							msgs = append(msgs,
+								map[string]interface{}{
+									"role":    "assistant",
+									"content": nil,
+									"tool_calls": []interface{}{
+										map[string]interface{}{
+											"id":   tc[2],
+											"type": "function",
+											"function": map[string]interface{}{
+												"name":      "paged_scan_file",
+												"arguments": tc[1],
+											},
+										},
+									},
+								},
+								map[string]interface{}{
+									"role":         "tool",
+									"tool_call_id": tc[2],
+									"name":         "paged_scan_file",
+									"content":      scanOut,
+								},
+							)
+							generic["messages"] = msgs
+							didInternalTool = true
+						}
+					}
+
+					if suppressChunk || (sawPagedScanInPass && strings.Contains(chunkStr, `"finish_reason":"tool_calls"`)) {
+						if didInternalTool && strings.Contains(chunkStr, `"finish_reason":"tool_calls"`) {
+							break
+						}
+						continue
 					}
 
 					deltaTxt, isReason := extractSSEDelta(chunkStr)
@@ -1449,7 +1534,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 					if deltaTxt != "" {
 						accumulated += deltaTxt
 					}
-					if (inThink || isReason) && cfg.AgentMode.NudgeOnLoop && pass < 2 {
+					if (inThink || isReason) && cfg.AgentMode.NudgeOnLoop && nudgePasses < 2 {
 						for _, tok := range strings.Fields(deltaTxt) {
 							thinkWords = append(thinkWords, strings.ToLower(tok))
 						}
@@ -1483,11 +1568,24 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 			}
 		}
 		resp.Body.Close()
+		if didInternalTool {
+			internalToolRounds++
+			accumulated = ""
+			thinkWords = nil
+			continue
+		}
 		if !needNudge {
 			break
 		}
+		nudgePasses++
 		nudged = true
 		s.nudgeCount.Add(1)
+		msgs, _ := generic["messages"].([]interface{})
+		generic["messages"] = append(msgs, map[string]interface{}{"role": "assistant", "content": accumulated + pivotCue})
+		generic["temperature"] = 0.85
+		accumulated += pivotCue
+		thinkWords = nil
+		emitSSEDelta(w, flusher, model, pivotCue)
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {

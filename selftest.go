@@ -816,6 +816,135 @@ func runBuiltInSelfTest() error {
 			return nil
 		}},
 	}
+			{"24_v312_streaming_paged_scan_and_tool_whitelist", func() error {
+			// 1. Verify core coding tools stay pinned while bulky mcp__* tools are pruned.
+			dietCfg := DefaultConfig()
+			dietCfg.AgentMode.MaxToolsPerTurn = 6
+			var tools []interface{}
+			for _, core := range []string{"read", "edit", "grep", "glob", "bash"} {
+				tools = append(tools, map[string]interface{}{
+					"type":     "function",
+					"function": map[string]interface{}{"name": core, "description": "core tool"},
+				})
+			}
+			for i := 0; i < 12; i++ {
+				tools = append(tools, map[string]interface{}{
+					"type":     "function",
+					"function": map[string]interface{}{"name": fmt.Sprintf("mcp__server__extra_%d", i), "description": strings.Repeat("schema ", 40)},
+				})
+			}
+			gen := map[string]interface{}{
+				"messages": []interface{}{map[string]interface{}{"role": "user", "content": "fix bug"}},
+				"tools":    tools,
+			}
+			ApplySemanticSchemaDiet(gen, dietCfg)
+			keptNames := map[string]bool{}
+			for _, item := range gen["tools"].([]interface{}) {
+				if m, ok := item.(map[string]interface{}); ok {
+					if fn, ok := m["function"].(map[string]interface{}); ok {
+						if n, ok := fn["name"].(string); ok {
+							keptNames[n] = true
+						}
+					}
+				}
+			}
+			for _, core := range []string{"read", "edit", "grep", "glob", "bash"} {
+				if !keptNames[core] {
+					return fmt.Errorf("core coding tool %q was unexpectedly pruned", core)
+				}
+			}
+
+			// 2. Verify streaming paged_scan_file interception + escaped-quote workspace path cleanup.
+			tmpDir, err := os.MkdirTemp("", "turtle_v312_scan_*")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(tmpDir)
+			targetFile := filepath.Join(tmpDir, "scan_target.txt")
+			if err := os.WriteFile(targetFile, []byte("alpha line\nNEEDLE_TOKEN_9942: secret launch code\nomega line\n"), 0644); err != nil {
+				return err
+			}
+
+			var reqCount int
+			var sawToolResult bool
+			mockSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqCount++
+				bodyBytes, _ := io.ReadAll(r.Body)
+				bodyStr := string(bodyBytes)
+
+				// Map-reduce page sweep sub-request (non-streaming)
+				if !strings.Contains(bodyStr, `"stream":true`) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Found NEEDLE_TOKEN_9942: secret launch code"}}]}`))
+					return
+				}
+
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				if !strings.Contains(bodyStr, `"role":"tool"`) {
+					// Pass 1: emit streaming paged_scan_file tool call with escaped quotes around relative filename
+					chunks := []string{
+						`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_scan_1","type":"function","function":{"name":"paged_scan_file","arguments":"{\"file_path\":\"\\\"scan_target.txt\\\"\",\"query\":\"NEEDLE_TOKEN\"}"}}]}}]}`,
+						`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+						`data: [DONE]`,
+					}
+					for _, c := range chunks {
+						_, _ = io.WriteString(w, c+"\n\n")
+						if fl != nil {
+							fl.Flush()
+						}
+					}
+					return
+				}
+
+				if strings.Contains(bodyStr, "NEEDLE_TOKEN_9942") {
+					sawToolResult = true
+				}
+				// Pass 2: stream final answer back to client
+				chunks := []string{
+					`data: {"choices":[{"delta":{"content":"Verified: NEEDLE_TOKEN_9942"}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+					`data: [DONE]`,
+				}
+				for _, c := range chunks {
+					_, _ = io.WriteString(w, c+"\n\n")
+					if fl != nil {
+						fl.Flush()
+					}
+				}
+			}))
+			defer mockSSE.Close()
+
+			scanCfg := DefaultConfig()
+			scanCfg.Backend = mockSSE.URL
+			scanCfg.AgentMode.Enabled = true
+			scanCfg.AgentMode.ExposePagedScanTool = true
+			scanSrv := NewProxyServer(scanCfg, filepath.Join(tmpDir, "cfg.json"))
+			scanSrv.pm.activeWorkDir = tmpDir
+			scanProxy := httptest.NewServer(scanSrv.Routes())
+			defer scanProxy.Close()
+
+			reqPayload := `{"model":"local-model","stream":true,"messages":[{"role":"system","content":"Working directory: ` + strings.ReplaceAll(tmpDir, `\`, `\\`) + `"},{"role":"user","content":"Find NEEDLE_TOKEN in scan_target.txt"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`
+			resp, err := http.Post(scanProxy.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqPayload))
+			if err != nil {
+				return err
+			}
+			streamBytes, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			streamOut := string(streamBytes)
+
+			if !sawToolResult {
+				return fmt.Errorf("mock backend never received role:tool result from paged_scan_file (reqCount=%d)", reqCount)
+			}
+			if strings.Contains(streamOut, `"paged_scan_file"`) {
+				return fmt.Errorf("paged_scan_file tool call leaked to SSE client: %s", streamOut)
+			}
+			if !strings.Contains(streamOut, "Verified: NEEDLE_TOKEN_9942") {
+				return fmt.Errorf("client stream missing final answer: %s", streamOut)
+			}
+			return nil
+		}},
+
 
 	totalStart := time.Now()
 	passed := 0

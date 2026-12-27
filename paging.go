@@ -1502,8 +1502,8 @@ func inferToolFilePath(msgs []interface{}, idx int) string {
 							if json.Unmarshal([]byte(args), &parsedArgs) == nil {
 								p := ""
 								for _, k := range []string{"filePath", "file_path", "path"} {
-									if v, ok := parsedArgs[k].(string); ok && strings.TrimSpace(v) != "" {
-										p = strings.TrimSpace(v)
+									if v, ok := parsedArgs[k].(string); ok && cleanToolPathArg(v) != "" {
+										p = cleanToolPathArg(v)
 										break
 									}
 								}
@@ -1522,7 +1522,7 @@ func inferToolFilePath(msgs []interface{}, idx int) string {
 								}
 							}
 							if match := pathLineRegex.FindString(args); match != "" {
-								return match
+								return cleanToolPathArg(match)
 							}
 						}
 					}
@@ -1760,6 +1760,7 @@ func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines i
 	if filePath == "" {
 		filePath, _ = args["path"].(string)
 	}
+	filePath = cleanToolPathArg(filePath)
 	if filePath != "" {
 		pm.SnapshotFileForEdit(filePath)
 	}
@@ -1805,23 +1806,40 @@ func (pm *PageManager) CheckSymbolCrossCheck(toolName, argsJSON string) (bool, s
 	return false, ""
 }
 
+func cleanToolPathArg(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) >= 2 && ((strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`)) || (strings.HasPrefix(s, `'`) && strings.HasSuffix(s, `'`))) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
 func (pm *PageManager) RunPagedScanTool(cfg ProxyConfig, model, pinnedSys, argsJSON string) string {
 	var args struct {
 		FilePath string `json:"file_path"`
+		AltPath  string `json:"filePath"`
 		Query    string `json:"query"`
 	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil || strings.TrimSpace(args.FilePath) == "" {
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return "Error: paged_scan_file requires JSON arguments {\"file_path\": \"...\", \"query\": \"...\"}"
 	}
-	data, err := os.ReadFile(filepath.Clean(args.FilePath))
-	if err != nil {
-		return fmt.Sprintf("Error reading %s: %v", args.FilePath, err)
+	rawPath := cleanToolPathArg(args.FilePath)
+	if rawPath == "" {
+		rawPath = cleanToolPathArg(args.AltPath)
 	}
-	pm.ExtractAndRecordSymbols(args.FilePath, string(data))
+	if rawPath == "" {
+		return "Error: paged_scan_file requires a non-empty file_path"
+	}
+	resolved := pm.resolveWorkPath(rawPath)
+	data, err := os.ReadFile(resolved)
+	if err != nil {
+		return fmt.Sprintf("Error reading %s: %v", resolved, err)
+	}
+	pm.ExtractAndRecordSymbols(resolved, string(data))
 	effChars := effectivePageBudget(cfg.PageChars, len(pinnedSys))
 	pages := splitPages(string(data), effChars, cfg.OverlapChars)
 	if len(pages) == 0 {
-		return fmt.Sprintf("File %s is empty.", args.FilePath)
+		return fmt.Sprintf("File %s is empty.", resolved)
 	}
 	q := strings.TrimSpace(args.Query)
 	if q == "" {
@@ -1830,7 +1848,7 @@ func (pm *PageManager) RunPagedScanTool(cfg ProxyConfig, model, pinnedSys, argsJ
 	indices := selectRelevantPages(pages, q, cfg.MaxHitPages)
 	hits, _ := sweepPagesConcurrent(cfg, pm, model, pinnedSys, pages, indices, q)
 	if len(hits) == 0 {
-		return fmt.Sprintf("No exact matches found across %s (%d pages) for: %s", args.FilePath, len(pages), q)
+		return fmt.Sprintf("No exact matches found across %s (%d pages) for: %s", resolved, len(pages), q)
 	}
 	out := cfg.MergePromptPrefix + "\n\n" + strings.Join(hits, "\n\n")
 	if len(out) > cfg.MaxMergeChars {

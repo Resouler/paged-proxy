@@ -166,7 +166,6 @@ func ApplyDynamicOutputRunway(generic map[string]interface{}, promptTokens, attW
 	return curMax
 }
 
-
 func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) int {
 	diet := cfg.V3Part2.SemanticSchemaDiet
 	rawTools, ok := generic["tools"].([]interface{})
@@ -174,7 +173,27 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 		return 0
 	}
 
-	keepSet := make(map[string]bool)
+	keepSet := map[string]bool{
+		"read":            true,
+		"write":           true,
+		"edit":            true,
+		"multi_edit":      true,
+		"multiedit":       true,
+		"grep":            true,
+		"glob":            true,
+		"search":          true,
+		"find":            true,
+		"list":            true,
+		"ls":              true,
+		"bash":            true,
+		"execute":         true,
+		"run_command":     true,
+		"shell":           true,
+		"tool_search":     true,
+		"todowrite":       true,
+		"todoread":        true,
+		"paged_scan_file": true,
+	}
 	for _, name := range diet.AlwaysKeepTools {
 		keepSet[strings.ToLower(strings.TrimSpace(name))] = true
 	}
@@ -296,18 +315,27 @@ func (lb *LoopBreaker) Reset() {
 }
 
 type streamingToolSlot struct {
+	id      string
 	name    string
 	args    strings.Builder
 	checked bool
 }
 
 type StreamingToolLoopTracker struct {
-	slots     map[int]*streamingToolSlot
-	Completed [][2]string
+	slots           map[int]*streamingToolSlot
+	Completed       [][2]string
+	CompletedWithID [][3]string
 }
 
 func NewStreamingToolLoopTracker() *StreamingToolLoopTracker {
 	return &StreamingToolLoopTracker{slots: make(map[int]*streamingToolSlot)}
+}
+
+func (st *StreamingToolLoopTracker) IsSlotToolName(idx int, target string) bool {
+	if slot, ok := st.slots[idx]; ok {
+		return slot.name == target
+	}
+	return false
 }
 
 func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreaker, maxIdentical int) (bool, string) {
@@ -316,7 +344,8 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 			FinishReason string `json:"finish_reason"`
 			Delta        struct {
 				ToolCalls []struct {
-					Index    int `json:"index"`
+					Index    int    `json:"index"`
+					ID       string `json:"id"`
 					Function struct {
 						Name      string `json:"name"`
 						Arguments string `json:"arguments"`
@@ -335,6 +364,9 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 			slot = &streamingToolSlot{}
 			st.slots[tc.Index] = slot
 		}
+		if tc.ID != "" {
+			slot.id = tc.ID
+		}
 		if tc.Function.Name != "" {
 			slot.name = tc.Function.Name
 		}
@@ -346,8 +378,13 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 			if strings.HasPrefix(argStr, "{") && strings.HasSuffix(argStr, "}") {
 				var tmp interface{}
 				if json.Unmarshal([]byte(argStr), &tmp) == nil {
-				slot.checked = true
-				st.Completed = append(st.Completed, [2]string{slot.name, argStr})
+					slot.checked = true
+					tcID := slot.id
+					if tcID == "" {
+						tcID = fmt.Sprintf("call_paged_scan_%d", tc.Index)
+					}
+					st.Completed = append(st.Completed, [2]string{slot.name, argStr})
+					st.CompletedWithID = append(st.CompletedWithID, [3]string{slot.name, argStr, tcID})
 
 					if tripped, msg := lb.RecordAndCheckToolCall(slot.name, argStr, maxIdentical); tripped {
 						return true, msg
@@ -357,16 +394,21 @@ func (st *StreamingToolLoopTracker) IngestChunk(chunkJSON string, lb *LoopBreake
 		}
 	}
 	if ch.FinishReason == "tool_calls" {
-		for _, slot := range st.slots {
+		for idx, slot := range st.slots {
 			if slot.name != "" && !slot.checked {
 				slot.checked = true
+				tcID := slot.id
+				if tcID == "" {
+					tcID = fmt.Sprintf("call_paged_scan_%d", idx)
+				}
 				st.Completed = append(st.Completed, [2]string{slot.name, slot.args.String()})
+				st.CompletedWithID = append(st.CompletedWithID, [3]string{slot.name, slot.args.String(), tcID})
 				if tripped, msg := lb.RecordAndCheckToolCall(slot.name, slot.args.String(), maxIdentical); tripped {
 					return true, msg
 				}
 			}
 		}
-		st.slots = make(map[int]*streamingToolSlot)		
+		st.slots = make(map[int]*streamingToolSlot)
 	}
 	return false, ""
 }
