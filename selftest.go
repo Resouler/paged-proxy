@@ -113,7 +113,13 @@ func runBuiltInSelfTest() error {
 				_, _ = io.WriteString(w, "data: [DONE]\n\n")
 				return
 			}
-						if strings.Contains(lastTxt, "STREAM_PAGED_SCAN_V312") {
+			allUserTxt := ""
+			for _, mRaw := range msgs {
+				if mMap, ok := mRaw.(map[string]interface{}); ok {
+					allUserTxt += extractText(mMap["content"]) + "\n"
+				}
+			}
+			if strings.Contains(allUserTxt, "STREAM_PAGED_SCAN_V312") {
 				hasToolMsg := false
 				sawNeedle := false
 				for _, mRaw := range msgs {
