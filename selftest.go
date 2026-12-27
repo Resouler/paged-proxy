@@ -815,7 +815,7 @@ func runBuiltInSelfTest() error {
 			}
 			return nil
 		}},
-	}
+	
 			{"24_v312_streaming_paged_scan_and_tool_whitelist", func() error {
 			// 1. Verify core coding tools stay pinned while bulky mcp__* tools are pruned.
 			dietCfg := DefaultConfig()
@@ -944,7 +944,7 @@ func runBuiltInSelfTest() error {
 			}
 			return nil
 		}},
-
+}
 
 	totalStart := time.Now()
 	passed := 0
