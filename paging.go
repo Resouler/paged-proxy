@@ -1498,6 +1498,29 @@ func inferToolFilePath(msgs []interface{}, idx int) string {
 						name, _ := fn["name"].(string)
 						args, _ := fn["arguments"].(string)
 						if strings.Contains(strings.ToLower(name), "read") || strings.Contains(strings.ToLower(name), "view") || strings.Contains(strings.ToLower(name), "scan") {
+							var parsedArgs map[string]interface{}
+							if json.Unmarshal([]byte(args), &parsedArgs) == nil {
+								p := ""
+								for _, k := range []string{"filePath", "file_path", "path"} {
+									if v, ok := parsedArgs[k].(string); ok && strings.TrimSpace(v) != "" {
+										p = strings.TrimSpace(v)
+										break
+									}
+								}
+								if p != "" {
+									off, hasOff := parsedArgs["offset"]
+									lim, hasLim := parsedArgs["limit"]
+									sl, hasSL := parsedArgs["start_line"]
+									el, hasEL := parsedArgs["end_line"]
+									if hasOff || hasLim {
+										return fmt.Sprintf("%s@%v:%v", p, off, lim)
+									}
+									if hasSL || hasEL {
+										return fmt.Sprintf("%s@%v:%v", p, sl, el)
+									}
+									return p
+								}
+							}
 							if match := pathLineRegex.FindString(args); match != "" {
 								return match
 							}
@@ -1608,7 +1631,7 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 				fileAtIdx[i] = f
 				latestReadByFile[f] = i
 				activeFiles = append(activeFiles, f)
-				pm.ExtractAndRecordSymbols(f, txt)
+				pm.ExtractAndRecordSymbols(strings.SplitN(f, "@", 2)[0], txt)
 			}
 			compacted, isErr := compactToolOutput(txt, cfg.AgentMode.ToolOutputMaxChars)
 			if i >= len(rawMsgs)-3 && isErr {

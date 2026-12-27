@@ -1162,6 +1162,7 @@ func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request
 	if _, hasMax := generic["max_tokens"]; !hasMax {
 		generic["max_tokens"] = cfg.MaxTokens
 	}
+	sanitizeOutboundGeneric(generic)
 	out, _ := json.Marshal(generic)
 	s.setPhase("Writing", parsed.Model, beURL, 0)
 	s.stats.Record(uint64(len(out)/3), 0.25, 64, time.Since(turnStart).Seconds(), 0, false, false, false)
@@ -1243,6 +1244,7 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 	_, hasJSONFmt := generic["response_format"]
 	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
 	for round := 0; round < 3; round++ {
+		sanitizeOutboundGeneric(generic)
 		payload, _ := json.Marshal(generic)
 		req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, beURL+"/v1/chat/completions", bytes.NewReader(payload))
 		if reqErr != nil {
@@ -1329,6 +1331,12 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 	}
 }
 
+func sanitizeOutboundGeneric(generic map[string]interface{}) {
+	if rawMsgs, ok := generic["messages"].([]interface{}); ok && len(rawMsgs) > 0 {
+		generic["messages"] = normalizeSingleLeadingSystem(rawMsgs)
+	}
+}
+
 func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Context, cfg ProxyConfig, beURL, apiKey string, generic map[string]interface{}, model string) bool {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1356,7 +1364,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 			thinkWords = nil
 			emitSSEDelta(w, flusher, model, pivotCue)
 		}
-
+		sanitizeOutboundGeneric(generic)
 		payload, _ := json.Marshal(generic)
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, beURL+"/v1/chat/completions", bytes.NewReader(payload))
 		if reqErr != nil {
