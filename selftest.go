@@ -879,7 +879,7 @@ func runBuiltInSelfTest() error {
 	
 		{"24_v312_streaming_paged_scan_and_tool_whitelist", func() error {
 			// 1. Verify core coding tools stay pinned while bulky mcp__* tools are pruned.
-			dietCfg := cfgStore.Get()
+					dietCfg := cfg
 			dietCfg.AgentMode.MaxToolsPerTurn = 6
 			var tools []interface{}
 			for _, core := range []string{"read", "edit", "grep", "glob", "bash"} {
