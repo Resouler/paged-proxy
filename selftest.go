@@ -880,8 +880,8 @@ func runBuiltInSelfTest() error {
 		{"24_v312_streaming_paged_scan_and_tool_whitelist", func() error {
 			// 1. Verify core coding tools stay pinned while bulky mcp__* tools are pruned.
 			var dietCfg ProxyConfig
-			dietCfg.V3Part2.SchemaDiet.Enabled = true
-			dietCfg.V3Part2.SchemaDiet.MaxToolsPerTurn = 6
+			dietCfg.V3Part2.SemanticSchemaDiet.Enabled = true
+			dietCfg.V3Part2.SemanticSchemaDiet.MaxToolsPerTurn = 6
 			var tools []interface{}
 			for _, core := range []string{"read", "edit", "grep", "glob", "bash"} {
 				tools = append(tools, map[string]interface{}{
