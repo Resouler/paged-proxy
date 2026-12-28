@@ -1729,18 +1729,24 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, flusher http.F
 		nudgePasses++
 		nudged = true
 		s.nudgeCount.Add(1)
+		nudgePrefix := ""
+		if inThink || strings.Count(accumulated, "<think>") > strings.Count(accumulated, "</think>") {
+			nudgePrefix = "\n</think>\n"
+		}
+		fullCue := nudgePrefix + pivotCue
 		msgs, _ := generic["messages"].([]interface{})
-		generic["messages"] = append(msgs, map[string]interface{}{"role": "assistant", "content": accumulated + pivotCue})
+		generic["messages"] = append(msgs, map[string]interface{}{"role": "assistant", "content": accumulated + fullCue})
 		generic["temperature"] = 0.85
-		accumulated += pivotCue
+		accumulated += fullCue
 		thinkWords = nil
-		emitSSEDelta(w, flusher, model, pivotCue)
+		emitSSEDelta(w, flusher, model, fullCue)
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}
 	return nudged
+
 }
 
 func extractSSEDelta(jsonChunk string) (string, bool) {
