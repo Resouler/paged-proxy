@@ -7,6 +7,8 @@
 *.dll
 *.so
 *.dylib
+resource_windows_amd64.syso
+turtle.ico
 
 # Test binary, built with `go test -c`
 *.test
