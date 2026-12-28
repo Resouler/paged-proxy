@@ -113,7 +113,7 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 
 	cfg := s.cfgStore.Get()
-	upstream := strings.TrimRight(cfg.TargetURL, "/") + "/v1/chat/completions"
+	upstream := strings.TrimRight(cfg.Backend, "/") + "/v1/chat/completions"
 
 	envHint := "Windows PowerShell"
 	if runtime.GOOS != "windows" {
