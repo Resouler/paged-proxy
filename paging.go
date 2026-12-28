@@ -753,36 +753,32 @@ func (pm *PageManager) BuildContinuityAnchor(wsID string) string {
 	return anchor
 }
 
-var workDirLineRegex = regexp.MustCompile(`(?im)^(?:working directory|workspace(?: root| path)?|current directory|cwd)\s*:\s*(.+)$`)
+var workDirLineRegex = regexp.MustCompile(`(?im)(?:^|[-*•>\s])(?:working[_ ]directory|workspace(?:[_ ]root|[_ ]path)?|project[_ ]root|current[_ ]directory|directory|cwd)\s*[:=>]\s*([^\r\n<]+)`)
+var winAbsDirRegex = regexp.MustCompile(`(?i)([a-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]+)`)
 
 func extractWorkspaceDir(prefixText string) string {
-	if m := workDirLineRegex.FindStringSubmatch(prefixText); len(m) > 1 {
-		dir := strings.TrimSpace(strings.Trim(m[1], "\"'`"))
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			return filepath.Clean(dir)
+	for _, m := range workDirLineRegex.FindAllStringSubmatch(prefixText, -1) {
+		if len(m) > 1 {
+			dir := strings.TrimSpace(strings.Trim(m[1], "\"'`<>"))
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				return filepath.Clean(dir)
+			}
+		}
+	}
+	for _, m := range winAbsDirRegex.FindAllStringSubmatch(prefixText, -1) {
+		if len(m) > 1 {
+			cand := filepath.Clean(strings.TrimSpace(m[1]))
+			if info, err := os.Stat(cand); err == nil {
+				if info.IsDir() {
+					return cand
+				}
+				return filepath.Dir(cand)
+			}
 		}
 	}
 	return ""
 }
 
-func (pm *PageManager) resolveWorkPath(filePath string) string {
-	cleaned := cleanToolPathArg(filePath)
-	if cleaned == "" {
-		return ""
-	}
-	clean := filepath.Clean(cleaned)
-	isWinDriveAbs := len(clean) >= 3 && ((clean[0] >= 'a' && clean[0] <= 'z') || (clean[0] >= 'A' && clean[0] <= 'Z')) && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/')
-	if filepath.IsAbs(clean) || isWinDriveAbs {
-		return clean
-	}
-	pm.mu.RLock()
-	wd := pm.activeWorkDir
-	pm.mu.RUnlock()
-	if wd != "" {
-		return filepath.Join(wd, clean)
-	}
-	return clean
-}
 
 func (pm *PageManager) EnsurePage0(prefixText string, cfg ProxyConfig) (int, bool) {
 	return pm.EnsureWorkspacePage0("ws_default", prefixText, cfg)
@@ -1573,6 +1569,11 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 		}
 	}
 	staticSys := strings.Join(leadingSys, "\n\n")
+	if wd := extractWorkspaceDir(staticSys); wd != "" {
+		pm.mu.Lock()
+		pm.activeWorkDir = wd
+		pm.mu.Unlock()
+	}
 	if wsID == "" || wsID == "ws_default" {
 		wsID = DeriveWorkspaceID("", staticSys)
 	}

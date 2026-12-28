@@ -197,6 +197,10 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 		"read_file":       true,
 		"write_to_file":   true,
 		"replace_in_file": true,
+		"task":            true,
+		"webfetch":        true,
+		"question":        true,
+		"skill":           true,
 	}
 	explicitSet := map[string]bool{
 		"paged_scan_file": true,
@@ -306,8 +310,8 @@ func normalizeToolHash(toolName, argsJSON string) string {
 }
 
 func (lb *LoopBreaker) RecordAndCheckToolCall(toolName, argsJSON string, maxIdentical int) (bool, string) {
-	if maxIdentical <= 0 {
-		maxIdentical = 2
+	if maxIdentical < 3 {
+		maxIdentical = 3
 	}
 	h := normalizeToolHash(toolName, argsJSON)
 
