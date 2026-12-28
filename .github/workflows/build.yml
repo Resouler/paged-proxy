@@ -19,10 +19,13 @@ jobs:
         with:
           go-version: '1.22'
 
+      - name: Generate Windows Turtle Icon Resource
+        run: go generate ./...
+
       - name: Build paged_proxy.exe
         run: go build -ldflags="-s -w" -o paged_proxy.exe .
 
-      - name: Run 23-Check Built-In Self-Test
+      - name: Run 26-Check Built-In Self-Test
         run: .\paged_proxy.exe --self-test
 
       - name: Upload Windows Binary Artifact
@@ -30,3 +33,4 @@ jobs:
         with:
           name: paged_proxy-windows-x64
           path: paged_proxy.exe
+
