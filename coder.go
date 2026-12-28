@@ -458,7 +458,11 @@ full, err := resolveSafe(p)
 if err != nil {
 return "Error: " + err.Error(), "", false
 }
-res := s.pm.RunPagedScanTool(s.cfgStore.Get(), q, full, "")
+		rx := ""
+		if strings.ContainsAny(q, "|.*+?[]()\\") {
+			rx = q
+		}
+		res := s.pm.RunPagedScanTool(s.cfgStore.Get(), q, full, rx)
 return res, "", !strings.HasPrefix(res, "Error")
 case "read_lines":
 p := getStr("path", "file_path", "filePath")
