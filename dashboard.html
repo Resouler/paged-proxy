@@ -86,12 +86,13 @@
     <span id="toast" style="font-size:12px;color:var(--warn);align-self:center;flex:1 1 180px;"></span>
   </div>
 
-  <!-- 4 Clean Navigation Tabs -->
+  <!-- 5 Clean Navigation Tabs -->
   <div class="tabs">
     <button class="tab-btn active" data-tab="tab1" onclick="switchTab('tab1')">1. Live Monitor</button>
     <button class="tab-btn" data-tab="tab2" onclick="switchTab('tab2')">2. Settings &amp; Tuning</button>
     <button class="tab-btn" data-tab="tab3" onclick="switchTab('tab3')">3. Profiles, Security &amp; Guide</button>
     <button class="tab-btn" data-tab="tab4" onclick="switchTab('tab4')">4. Projects &amp; Vault</button>
+	<button class="tab-btn" data-tab="tab5" onclick="switchTab('tab5')">5. 8GB Coder</button>
   </div>
 
   <!-- TAB 1: LIVE MONITOR -->
@@ -339,8 +340,184 @@
     </div>
   </div>
 
+  <!-- TAB 5: 8GB CODER (LEAN 4-TOOL AGENT WITH LIVE VISUAL FEED) -->
+  <div id="tab5" class="tab-panel">
+    <div class="card" style="margin-bottom:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <div>
+          <div class="label" style="margin:0;">🐢 8GB Native Coder (4 Surgical Tools · Zero OpenCode Bloat)</div>
+          <div class="sub">Runs directly in your selected workspace sandbox with live step cards, collapsible &lt;think&gt;, and instant diffs.</div>
+        </div>
+        <span id="coderStatusPill" class="pill" style="background:rgba(148,163,184,0.18);color:var(--muted);">Idle</span>
+      </div>
+
+      <div class="row" style="margin-bottom:8px;">
+        <select id="coderRepoSelect" style="max-width:220px;">
+          <option value="paged-proxy">paged-proxy</option>
+        </select>
+        <input id="coderModelInput" type="text" value="bonsai" placeholder="Model ID (e.g. bonsai)" style="max-width:160px;" />
+        <button class="primary" id="coderRunBtn" onclick="startCoderRun()">▶ Run Task</button>
+        <button class="danger" id="coderStopBtn" onclick="stopCoderRun()" disabled>■ Stop</button>
+        <button onclick="clearCoderFeed()">Clear Feed</button>
+      </div>
+
+      <textarea id="coderPromptInput" rows="4" style="width:100%;font-family:inherit;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
+    </div>
+
+    <div id="coderFeed" style="display:flex;flex-direction:column;gap:8px;"></div>
+  </div>
+
+  <script>
+  let coderAbortCtrl = null;
+  let coderCurThinkEl = null;
+  let coderCurTextEl = null;
+  let coderStepStart = 0;
+
+  function clearCoderFeed() {
+    $('coderFeed').innerHTML = '';
+    coderCurThinkEl = null;
+    coderCurTextEl = null;
+  }
+
+  function appendCoderCard(html) {
+    const div = document.createElement('div');
+    div.className = 'card';
+    div.style.padding = '10px 12px';
+    div.innerHTML = html;
+    $('coderFeed').appendChild(div);
+    div.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    return div;
+  }
+
+  async function stopCoderRun() {
+    if (coderAbortCtrl) coderAbortCtrl.abort();
+    await fetch('/v1/coder/stop', { method: 'POST' });
+    $('coderStatusPill').textContent = 'Stopped';
+    $('coderRunBtn').disabled = false;
+    $('coderStopBtn').disabled = true;
+  }
+
+  async function startCoderRun() {
+    const prompt = $('coderPromptInput').value.trim();
+    if (!prompt) return;
+    const repo = ($('coderRepoSelect').value || ($('repoSelect') && $('repoSelect').value) || 'paged-proxy').trim();
+    const model = ($('coderModelInput').value || 'bonsai').trim();
+
+    clearCoderFeed();
+    $('coderRunBtn').disabled = true;
+    $('coderStopBtn').disabled = false;
+    $('coderStatusPill').textContent = '● Connecting...';
+    $('coderStatusPill').style.color = 'var(--warn)';
+    coderAbortCtrl = new AbortController();
+
+    try {
+      const resp = await fetch('/v1/coder/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo, prompt, model }),
+        signal: coderAbortCtrl.signal
+      });
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const ln of lines) {
+          if (!ln.startsWith('data: ')) continue;
+          let ev;
+          try { ev = JSON.parse(ln.slice(6)); } catch { continue; }
+          handleCoderEvent(ev);
+        }
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        appendCoderCard(`<div style="color:var(--danger);font-size:12px;">Error: ${e.message}</div>`);
+      }
+    } finally {
+      $('coderRunBtn').disabled = false;
+      $('coderStopBtn').disabled = true;
+    }
+  }
+
+  function handleCoderEvent(ev) {
+    const pill = $('coderStatusPill');
+    if (ev.type === 'status') {
+      pill.textContent = '● ' + (ev.phase || 'Working');
+      pill.style.color = 'var(--good)';
+      coderCurThinkEl = null;
+      coderCurTextEl = null;
+      coderStepStart = Date.now();
+    } else if (ev.type === 'think') {
+      if (!coderCurThinkEl) {
+        const card = appendCoderCard(`
+          <details open style="font-size:12px;">
+            <summary style="cursor:pointer;color:var(--muted);font-weight:600;">💭 Thinking (Step ${ev.step || 1})</summary>
+            <pre class="coder-think-body" style="white-space:pre-wrap;color:var(--muted);margin-top:6px;max-height:180px;overflow:auto;font-size:11px;"></pre>
+          </details>
+        `);
+        coderCurThinkEl = card.querySelector('.coder-think-body');
+        coderCurThinkEl.dataset.summaryEl = '1';
+      }
+      coderCurThinkEl.textContent += ev.delta || '';
+      coderCurThinkEl.scrollTop = coderCurThinkEl.scrollHeight;
+      const sec = ((Date.now() - coderStepStart) / 1000).toFixed(1);
+      const tps = ev.tps ? ` · ${ev.tps.toFixed(1)} tok/s` : '';
+      coderCurThinkEl.parentElement.querySelector('summary').textContent = `💭 Thought ${sec}s${tps} (Step ${ev.step || 1})`;
+    } else if (ev.type === 'text') {
+      if (!coderCurTextEl) {
+        const card = appendCoderCard(`<div class="coder-text-body" style="white-space:pre-wrap;font-size:13px;line-height:1.45;"></div>`);
+        coderCurTextEl = card.querySelector('.coder-text-body');
+      }
+      coderCurTextEl.textContent += ev.delta || '';
+    } else if (ev.type === 'tool_start') {
+      coderCurThinkEl = null;
+      coderCurTextEl = null;
+      const icons = { scan_file: '🔍', read_lines: '📄', patch_file: '✏️', run_cmd: '⚡' };
+      const icon = icons[ev.tool] || '🔧';
+      const card = appendCoderCard(`
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+          <span><strong>${icon} ${ev.tool}</strong> <code style="color:var(--muted);">${(ev.args || '').slice(0, 120)}</code></span>
+          <span class="coder-tool-badge" style="color:var(--warn);">running...</span>
+        </div>
+        <div class="coder-tool-out" style="font-size:11px;color:var(--muted);margin-top:4px;"></div>
+      `);
+      card.id = 'coder-last-tool';
+    } else if (ev.type === 'tool_done') {
+      const card = $('coder-last-tool');
+      if (card) {
+        card.removeAttribute('id');
+        const badge = card.querySelector('.coder-tool-badge');
+        badge.textContent = ev.ok ? '✓ done' : '✗ failed';
+        badge.style.color = ev.ok ? 'var(--good)' : 'var(--danger)';
+        const outEl = card.querySelector('.coder-tool-out');
+        outEl.textContent = ev.summary || '';
+        if (ev.diff) {
+          const pre = document.createElement('pre');
+          pre.style.cssText = 'margin-top:6px;padding:8px;border-radius:6px;background:rgba(15,23,42,0.65);font-size:11px;overflow:auto;max-height:220px;';
+          pre.textContent = ev.diff;
+          card.appendChild(pre);
+        }
+      }
+    } else if (ev.type === 'done') {
+      pill.textContent = '✓ Finished (' + (ev.reason || 'done') + ')';
+      pill.style.color = 'var(--good)';
+      if (typeof refreshRepoDiff === 'function') refreshRepoDiff();
+    } else if (ev.type === 'error') {
+      pill.textContent = '✗ Error';
+      pill.style.color = 'var(--danger)';
+      appendCoderCard(`<div style="color:var(--danger);font-size:12px;">${ev.message}</div>`);
+    }
+  }
+  </script>
+
+
   <footer>
-    <span>MASTERMIND v10 · Universal Lego Block v3.1 · Zero External Go Dependencies</span>
+    <span>MASTERMIND v12 · Universal Lego Block v3.1 · Zero External Go Dependencies</span>
     <a id="supportLink" href="https://resouler.github.io" target="_blank" rel="noopener noreferrer">Turtle Me a Coffee 🐢☕</a>
   </footer>
 </div>
