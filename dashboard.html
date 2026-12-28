@@ -480,7 +480,7 @@
         coderCurTextEl = card.querySelector('.coder-text-body');
       }
       coderCurTextEl.textContent += ev.delta || '';
-    } else if (ev.type === 'tool_start') {
+        } else if (ev.type === 'tool_start') {
       coderCurThinkEl = null;
       coderCurTextEl = null;
       const icons = { scan_file: '🔍', read_lines: '📄', patch_file: '✏️', run_cmd: '⚡' };
@@ -492,16 +492,19 @@
         </div>
         <div class="coder-tool-out" style="font-size:11px;color:var(--muted);margin-top:4px;"></div>
       `);
-      card.id = 'coder-last-tool';
+      card.classList.add('coder-tool-running');
     } else if (ev.type === 'tool_done') {
-      const card = $('coder-last-tool');
+      const running = document.querySelectorAll('.coder-tool-running');
+      const card = running.length ? running[running.length - 1] : null;
       if (card) {
-        card.removeAttribute('id');
+        card.classList.remove('coder-tool-running');
         const badge = card.querySelector('.coder-tool-badge');
-        badge.textContent = ev.ok ? '✓ done' : '✗ failed';
-        badge.style.color = ev.ok ? 'var(--good)' : 'var(--danger)';
+        if (badge) {
+          badge.textContent = ev.ok ? '✓ done' : '✗ failed';
+          badge.style.color = ev.ok ? 'var(--good)' : 'var(--danger)';
+        }
         const outEl = card.querySelector('.coder-tool-out');
-        outEl.textContent = ev.summary || '';
+        if (outEl) outEl.textContent = ev.summary || '';
         if (ev.diff) {
           const pre = document.createElement('pre');
           pre.style.cssText = 'margin-top:6px;padding:8px;border-radius:6px;background:rgba(15,23,42,0.65);font-size:11px;overflow:auto;max-height:220px;';
@@ -510,12 +513,16 @@
         }
       }
     } else if (ev.type === 'done') {
-      pill.textContent = '✓ Finished (' + (ev.reason || 'done') + ')';
-      pill.style.color = 'var(--good)';
+      if (pill) {
+        pill.textContent = '✓ Finished (' + (ev.reason || 'done') + ')';
+        pill.style.color = 'var(--good)';
+      }
       if (typeof refreshRepoDiff === 'function') refreshRepoDiff();
     } else if (ev.type === 'error') {
-      pill.textContent = '✗ Error';
-      pill.style.color = 'var(--danger)';
+      if (pill) {
+        pill.textContent = '✗ Error';
+        pill.style.color = 'var(--danger)';
+      }
       appendCoderCard(`<div style="color:var(--danger);font-size:12px;">${ev.message}</div>`);
     }
   }

@@ -233,13 +233,6 @@ Rules:
 			}
 			messages = append([]map[string]interface{}{messages[0], messages[1]}, tail...)
 		}
-		for idx := 2; idx < len(messages)-4; idx++ {
-			if messages[idx]["role"] == "tool" {
-				if content, ok := messages[idx]["content"].(string); ok && len(content) > 1200 {
-					messages[idx]["content"] = content[:900] + "\n...[older read compacted; see Completed Actions checklist above]..."
-				}
-			}
-		}
 		emitCoderEvent(w, flusher, "status", map[string]interface{}{
 			"phase": fmt.Sprintf("Step %d · Generating", step),
 			"step":  step,
