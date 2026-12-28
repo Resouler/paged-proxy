@@ -409,11 +409,11 @@ if patchedThisTurn {
 readOnlyStreak = 0
 } else {
 readOnlyStreak++
-if readOnlyStreak >= 3 {
+if readOnlyStreak >= 6 {
 readOnlyStreak = 0
 messages = append(messages, map[string]interface{}{
 "role":    "user",
-"content": "You have inspected enough context. Call patch_file now to apply the next concrete code edit.",
+"content": "You have inspected several slices now. Call patch_file to apply your next concrete edit.",
 })
 }
 }
@@ -476,8 +476,34 @@ full, err := resolveSafe(p)
 if err != nil {
 return "Error: " + err.Error(), "", false
 }
-res := s.pm.RunPagedScanTool(s.cfgStore.Get(), full, q, "")
-return res, "", !strings.HasPrefix(res, "Error")
+		rawBytes, err := os.ReadFile(full)
+		if err != nil {
+			return "Error: " + err.Error(), "", false
+		}
+		lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
+		terms := strings.Split(strings.ToLower(q), "|")
+		var hits []string
+		for idx, ln := range lines {
+			low := strings.ToLower(ln)
+			matched := q == ""
+			for _, t := range terms {
+				if t = strings.TrimSpace(t); t != "" && strings.Contains(low, t) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				hits = append(hits, fmt.Sprintf("L%d: %s", idx+1, strings.TrimSpace(ln)))
+				if len(hits) >= 40 {
+					break
+				}
+			}
+		}
+		if len(hits) == 0 {
+			return fmt.Sprintf("No matches for %q in %s (Total: %d lines).", q, filepath.Base(full), len(lines)), "", true
+		}
+		return fmt.Sprintf("Found %d match(es) in %s (Total: %d lines):\n%s",
+			len(hits), filepath.Base(full), len(lines), strings.Join(hits, "\n")), "", true
 case "read_lines":
 p := getStr("path", "file_path", "filePath")
 start := getInt(1, "start_line", "offset", "start")
