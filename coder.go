@@ -215,7 +215,6 @@ Rules:
 	}
 		var progressLog []string
 	basePrompt := req.Prompt
-	readOnlyStreak := 0
 	// maxSteps <= 0 means unlimited (runs until finished or Stop is clicked)
 	for step := 1; maxSteps <= 0 || step <= maxSteps; step++ {
 		if ctx.Err() != nil {
