@@ -62,6 +62,7 @@ type AgentModeConfig struct {
 	NudgeRepeatThreshold    int    `json:"nudge_repeat_threshold"`
 	VerifyCmd               string `json:"verify_cmd"`
 	MaxSelfHealRetries      int    `json:"max_self_heal_retries"`
+	CoderMaxSteps 			int    `json:"coder_max_steps"`
 }
 
 type OracleConfig struct {
@@ -282,6 +283,8 @@ func defaultConfig() ProxyConfig {
 			NudgeRepeatThreshold:    3,
 			VerifyCmd:               "",
 			MaxSelfHealRetries:      2,
+			CoderMaxSteps: 60,
+
 		},
 		SimulacrumOracle: OracleConfig{
 			Enabled:          false,

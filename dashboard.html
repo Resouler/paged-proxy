@@ -356,6 +356,7 @@
           <option value="paged-proxy">paged-proxy</option>
         </select>
         <input id="coderModelInput" type="text" value="bonsai" placeholder="Model ID (e.g. bonsai)" style="max-width:160px;" />
+		<input id="coderMaxSteps" type="number" value="60" min="0" title="Max steps (0 = unlimited)" style="max-width:95px;" />
         <button class="primary" id="coderRunBtn" onclick="startCoderRun()">▶ Run Task</button>
         <button class="danger" id="coderStopBtn" onclick="stopCoderRun()" disabled>■ Stop</button>
         <button onclick="clearCoderFeed()">Clear Feed</button>
@@ -414,7 +415,12 @@
       const resp = await fetch('/v1/coder/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repo, prompt, model }),
+        body: JSON.stringify({
+          repo,
+          prompt,
+          model,
+          max_steps: parseInt(($('coderMaxSteps') && $('coderMaxSteps').value) || '0', 10)
+        }),
         signal: coderAbortCtrl.signal
       });
       const reader = resp.body.getReader();

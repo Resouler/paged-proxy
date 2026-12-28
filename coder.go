@@ -26,9 +26,10 @@ type coderSessionState struct {
 var activeCoder = &coderSessionState{}
 
 type coderRunReq struct {
-	Repo   string `json:"repo"`
-	Prompt string `json:"prompt"`
-	Model  string `json:"model"`
+	Repo     string `json:"repo"`
+	Prompt   string `json:"prompt"`
+	Model    string `json:"model"`
+	MaxSteps *int   `json:"max_steps,omitempty"`
 }
 
 func emitCoderEvent(w http.ResponseWriter, flusher http.Flusher, eventType string, payload map[string]interface{}) {
@@ -208,9 +209,12 @@ Rules:
 	})
 
 	readOnlyStreak := 0
-	maxSteps := 25
-
-	for step := 1; step <= maxSteps; step++ {
+	maxSteps := cfg.AgentMode.CoderMaxSteps
+	if req.MaxSteps != nil {
+		maxSteps = *req.MaxSteps
+	}
+	// maxSteps <= 0 means unlimited (runs until finished or Stop is clicked)
+	for step := 1; maxSteps <= 0 || step <= maxSteps; step++ {
 		if ctx.Err() != nil {
 			emitCoderEvent(w, flusher, "done", map[string]interface{}{"reason": "stopped"})
 			return
@@ -458,11 +462,11 @@ full, err := resolveSafe(p)
 if err != nil {
 return "Error: " + err.Error(), "", false
 }
-		rx := ""
-		if strings.ContainsAny(q, "|.*+?[]()\\") {
-			rx = q
-		}
-		res := s.pm.RunPagedScanTool(s.cfgStore.Get(), q, full, rx)
+		scanJSON, _ := json.Marshal(map[string]string{
+			"file_path": full,
+			"query":     q,
+		})
+		res := s.pm.RunPagedScanTool(s.cfgStore.Get(), string(scanJSON), "", "")
 return res, "", !strings.HasPrefix(res, "Error")
 case "read_lines":
 p := getStr("path", "file_path", "filePath")
