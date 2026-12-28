@@ -1,3 +1,4 @@
+//go:generate go run gen_icon.go
 package main
 
 import (
