@@ -412,6 +412,7 @@ func runBuiltInSelfTest() error {
 				"messages": []map[string]string{{"role": "user", "content": "REPEAT_TOOL_TEST"}},
 			})
 			_, _ = http.Post(proxy.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+			_, _ = http.Post(proxy.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
 			r2, err := http.Post(proxy.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
 			if err != nil {
 				return err
