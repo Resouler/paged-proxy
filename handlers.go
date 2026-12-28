@@ -251,6 +251,8 @@ func (s *ProxyServer) Routes() http.Handler {
 	mux.HandleFunc("/v1/projects/import", s.vault.HandleProjectsImport)
 	mux.HandleFunc("/v1/projects/diff", s.vault.HandleProjectsDiff)
 	mux.HandleFunc("/v1/projects/push", s.vault.HandleProjectsPush)
+	mux.HandleFunc("/v1/coder/run", s.handleCoderRun)
+	mux.HandleFunc("/v1/coder/stop", s.handleCoderStop)
 	mux.HandleFunc("/v1/alerts/test", s.alerts.HandleTestAlert)
 	mux.HandleFunc("/v1/debug-bundle", s.handleDebugBundle)
 	mux.HandleFunc("/nudge", s.handleNudge)
