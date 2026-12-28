@@ -213,6 +213,9 @@ Rules:
 	if req.MaxSteps != nil {
 		maxSteps = *req.MaxSteps
 	}
+		var progressLog []string
+	basePrompt := req.Prompt
+	readOnlyStreak := 0
 	// maxSteps <= 0 means unlimited (runs until finished or Stop is clicked)
 	for step := 1; maxSteps <= 0 || step <= maxSteps; step++ {
 		if ctx.Err() != nil {
@@ -220,22 +223,24 @@ Rules:
 			return
 		}
 
-		// Pin system (0) + original task (1), keep only the 6 most recent messages so 16K VRAM stays <5k tok & 20+ tok/s
-		if len(messages) > 8 {
-			tail := append([]map[string]interface{}{}, messages[len(messages)-6:]...)
+		// Keep system (0) + pinned task + progress checklist (1), plus the last 14 messages (7 turns) so 16K VRAM stays <6k tok with zero amnesia
+		if len(progressLog) > 0 {
+			messages[1]["content"] = basePrompt + "\n\n[Completed Actions — DO NOT repeat these reads/scans, move forward to remaining lines or patch_file]:\n- " + strings.Join(progressLog, "\n- ")
+		}
+		if len(messages) > 16 {
+			tail := append([]map[string]interface{}{}, messages[len(messages)-14:]...)
 			for len(tail) > 0 && tail[0]["role"] == "tool" {
 				tail = tail[1:]
 			}
 			messages = append([]map[string]interface{}{messages[0], messages[1]}, tail...)
 		}
-		for idx := 2; idx < len(messages)-2; idx++ {
+		for idx := 2; idx < len(messages)-4; idx++ {
 			if messages[idx]["role"] == "tool" {
-				if content, ok := messages[idx]["content"].(string); ok && len(content) > 260 {
-					messages[idx]["content"] = content[:180] + "\n...[compacted to preserve 8GB VRAM speed]..."
+				if content, ok := messages[idx]["content"].(string); ok && len(content) > 1200 {
+					messages[idx]["content"] = content[:900] + "\n...[older read compacted; see Completed Actions checklist above]..."
 				}
 			}
 		}
-
 		emitCoderEvent(w, flusher, "status", map[string]interface{}{
 			"phase": fmt.Sprintf("Step %d · Generating", step),
 			"step":  step,
@@ -389,6 +394,17 @@ emitCoderEvent(w, flusher, "tool_start", map[string]interface{}{
 "args": rawArgs,
 })
 output, diffPreview, ok := s.execCoderTool(ctx, workDir, tc.Name, rawArgs)
+			if ok {
+				entry := fmt.Sprintf("%s(%s) -> %s", tc.Name, strings.TrimSpace(rawArgs), summarizeCoderOutput(output))
+				if len(entry) > 160 {
+					entry = entry[:160] + "..."
+				}
+				progressLog = append(progressLog, entry)
+				if len(progressLog) > 20 {
+					progressLog = progressLog[len(progressLog)-20:]
+				}
+			}
+
 if tc.Name == "patch_file" && ok {
 patchedThisTurn = true
 }
