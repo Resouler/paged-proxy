@@ -113,7 +113,7 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 
 	cfg := s.cfgStore.Get()
-	upstream := strings.TrimRight(cfg.BackendURL, "/") + "/v1/chat/completions"
+	upstream := strings.TrimRight(cfg.TargetURL, "/") + "/v1/chat/completions"
 
 	envHint := "Windows PowerShell"
 	if runtime.GOOS != "windows" {
@@ -458,7 +458,7 @@ full, err := resolveSafe(p)
 if err != nil {
 return "Error: " + err.Error(), "", false
 }
-res := s.pm.RunPagedScanTool(full, q)
+res := s.pm.RunPagedScanTool(s.cfgStore.Get(), full, q, "")
 return res, "", !strings.HasPrefix(res, "Error")
 case "read_lines":
 p := getStr("path", "file_path", "filePath")
