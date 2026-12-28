@@ -1653,16 +1653,22 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, flusher http.F
 						}
 					}
 
-					if suppressChunk {
-						if didInternalTool && isToolCallsFinish {
-							break
-						}
-						continue
-					}
-					if filteredChunk != "" {
-						chunkStr = filteredChunk
-						line = "data: " + filteredChunk + "\n"
-					}
+			if suppressChunk {
+				if didInternalTool && isToolCallsFinish {
+					break
+				}
+				continue
+			}
+			if filteredChunk != "" {
+				if didInternalTool && isToolCallsFinish {
+					filteredChunk = strings.ReplaceAll(filteredChunk, `"finish_reason":"tool_calls"`, `"finish_reason":null`)
+					filteredChunk = strings.ReplaceAll(filteredChunk, `"finish_reason": "tool_calls"`, `"finish_reason": null`)
+				}
+				chunkStr = filteredChunk
+				line = "data: " + filteredChunk + "\n"
+			} else if didInternalTool && isToolCallsFinish {
+				break
+			}
 
 					deltaTxt, isReason := extractSSEDelta(chunkStr)
 					if strings.Contains(deltaTxt, "<think>") {
