@@ -220,11 +220,18 @@ Rules:
 			return
 		}
 
-		// Sliding-window hygiene: compact tool outputs older than the last 4 messages so 16K VRAM stays fast
-		for idx := 2; idx < len(messages)-4; idx++ {
+		// Pin system (0) + original task (1), keep only the 6 most recent messages so 16K VRAM stays <5k tok & 20+ tok/s
+		if len(messages) > 8 {
+			tail := append([]map[string]interface{}{}, messages[len(messages)-6:]...)
+			for len(tail) > 0 && tail[0]["role"] == "tool" {
+				tail = tail[1:]
+			}
+			messages = append([]map[string]interface{}{messages[0], messages[1]}, tail...)
+		}
+		for idx := 2; idx < len(messages)-2; idx++ {
 			if messages[idx]["role"] == "tool" {
-				if content, ok := messages[idx]["content"].(string); ok && len(content) > 600 {
-					messages[idx]["content"] = content[:350] + "\n...[older tool result compacted to save 16K VRAM]..."
+				if content, ok := messages[idx]["content"].(string); ok && len(content) > 260 {
+					messages[idx]["content"] = content[:180] + "\n...[compacted to preserve 8GB VRAM speed]..."
 				}
 			}
 		}
@@ -414,8 +421,15 @@ messages = append(messages, map[string]interface{}{
 emitCoderEvent(w, flusher, "done", map[string]interface{}{"reason": "max_steps", "steps": maxSteps})
 }
 func (s *ProxyServer) execCoderTool(ctx context.Context, workDir, name, rawArgs string) (string, string, bool) {
-var args map[string]interface{}
-_ = json.Unmarshal([]byte(rawArgs), &args)
+	var args map[string]interface{}
+	trimmedArgs := strings.TrimSpace(rawArgs)
+	if strings.HasPrefix(trimmedArgs, "\"") {
+		var inner string
+		if json.Unmarshal([]byte(trimmedArgs), &inner) == nil {
+			trimmedArgs = inner
+		}
+	}
+	_ = json.Unmarshal([]byte(trimmedArgs), &args)
 getStr := func(keys ...string) string {
 for _, k := range keys {
 if v, ok := args[k]; ok && v != nil {
@@ -462,11 +476,7 @@ full, err := resolveSafe(p)
 if err != nil {
 return "Error: " + err.Error(), "", false
 }
-		scanJSON, _ := json.Marshal(map[string]string{
-			"file_path": full,
-			"query":     q,
-		})
-		res := s.pm.RunPagedScanTool(s.cfgStore.Get(), string(scanJSON), "", "")
+res := s.pm.RunPagedScanTool(s.cfgStore.Get(), full, q, "")
 return res, "", !strings.HasPrefix(res, "Error")
 case "read_lines":
 p := getStr("path", "file_path", "filePath")
