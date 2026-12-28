@@ -779,6 +779,24 @@ func extractWorkspaceDir(prefixText string) string {
 	return ""
 }
 
+func (pm *PageManager) resolveWorkPath(filePath string) string {
+	cleaned := cleanToolPathArg(filePath)
+	if cleaned == "" {
+		return ""
+	}
+	clean := filepath.Clean(cleaned)
+	isWinDriveAbs := len(clean) >= 3 && ((clean[0] >= 'a' && clean[0] <= 'z') || (clean[0] >= 'A' && clean[0] <= 'Z')) && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/')
+	if filepath.IsAbs(clean) || isWinDriveAbs {
+		return clean
+	}
+	pm.mu.RLock()
+	wd := pm.activeWorkDir
+	pm.mu.RUnlock()
+	if wd != "" {
+		return filepath.Join(wd, clean)
+	}
+	return clean
+}
 
 func (pm *PageManager) EnsurePage0(prefixText string, cfg ProxyConfig) (int, bool) {
 	return pm.EnsureWorkspacePage0("ws_default", prefixText, cfg)
