@@ -169,7 +169,7 @@ func ApplyDynamicOutputRunway(generic map[string]interface{}, promptTokens, attW
 func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) int {
 	diet := cfg.V3Part2.SemanticSchemaDiet
 	rawTools, ok := generic["tools"].([]interface{})
-	if !ok || !diet.Enabled || diet.MaxToolsPerTurn <= 0 || len(rawTools) <= diet.MaxToolsPerTurn {
+	if !ok || !diet.Enabled || diet.MaxToolsPerTurn <= 0 {
 		return 0
 	}
 
@@ -186,7 +186,6 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 		"list":            true,
 		"ls":              true,
 		"bash":            true,
-		"execute":         true,
 		"run_command":     true,
 		"shell":           true,
 		"tool_search":     true,
@@ -208,6 +207,18 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 	for _, name := range diet.AlwaysKeepTools {
 		if clean := strings.ToLower(strings.TrimSpace(name)); clean != "" {
 			explicitSet[clean] = true
+		}
+	}
+
+	hasDirectCodingTools := false
+	for _, t := range rawTools {
+		m, _ := t.(map[string]interface{})
+		fn, _ := m["function"].(map[string]interface{})
+		name, _ := fn["name"].(string)
+		ln := strings.ToLower(strings.TrimSpace(name))
+		if ln == "read" || ln == "edit" || ln == "bash" {
+			hasDirectCodingTools = true
+			break
 		}
 	}
 
@@ -242,6 +253,7 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 	}
 	list := make([]scoredTool, 0, len(rawTools))
 	explicitCount := 0
+	prunedChars := 0
 	for _, t := range rawTools {
 		rawBytes, _ := json.Marshal(t)
 		m, _ := t.(map[string]interface{})
@@ -249,6 +261,13 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 		name, _ := fn["name"].(string)
 		desc, _ := fn["description"].(string)
 		ln := strings.ToLower(strings.TrimSpace(name))
+
+		// Drop OpenCode's sandboxed QuickJS "execute" wrapper when direct read/edit/bash tools exist.
+		if ln == "execute" && hasDirectCodingTools && !explicitSet["execute"] {
+			prunedChars += len(rawBytes)
+			continue
+		}
+
 		prio := 0
 		if explicitSet[ln] {
 			prio = 2
@@ -280,7 +299,6 @@ func ApplySemanticSchemaDiet(generic map[string]interface{}, cfg ProxyConfig) in
 		limit = explicitCount
 	}
 	kept := make([]interface{}, 0, limit)
-	prunedChars := 0
 	for i, item := range list {
 		if i < limit {
 			kept = append(kept, item.raw)

@@ -1481,10 +1481,15 @@ func compactToolOutput(raw string, maxChars int) (string, bool) {
 			}
 		}
 	}
-	headLen, tailLen := maxChars/3, maxChars/3
+	notice := "\n...[paged-proxy: large output compacted to protect 16k VRAM; use read(filePath, offset, limit<=200) for verbatim lines or paged_scan_file(file_path, query) to search all pages]...\n"
+	avail := maxChars - len(notice)
+	if avail < 200 {
+		avail = 200
+	}
+	headLen, tailLen := avail/2, avail/2
 	var sb strings.Builder
 	sb.WriteString(raw[:headLen])
-	sb.WriteString("\n...[truncated tool output]...\n")
+	sb.WriteString(notice)
 	if len(errLines) > 0 {
 		sb.WriteString("[Extracted Diagnostics]\n")
 		sb.WriteString(strings.Join(errLines, "\n"))
@@ -1657,13 +1662,19 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 		}
 		if role, _ := m["role"].(string); strings.EqualFold(role, "tool") {
 			txt := extractText(m["content"])
-			if f := inferToolFilePath(rawMsgs, i); f != "" {
+			f := inferToolFilePath(rawMsgs, i)
+			if f != "" {
 				fileAtIdx[i] = f
 				latestReadByFile[f] = i
 				activeFiles = append(activeFiles, f)
 				pm.ExtractAndRecordSymbols(strings.SplitN(f, "@", 2)[0], txt)
 			}
-			compacted, isErr := compactToolOutput(txt, cfg.AgentMode.ToolOutputMaxChars)
+			maxOut := cfg.AgentMode.ToolOutputMaxChars
+			if strings.Contains(f, "@") && maxOut < 12000 {
+				maxOut = 12000
+			}
+			compacted, isErr := compactToolOutput(txt, maxOut)
+
 			if i >= len(rawMsgs)-3 && isErr {
 				hasRecentErr = true
 			}
