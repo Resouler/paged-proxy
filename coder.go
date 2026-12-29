@@ -1803,11 +1803,13 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 	}
 	var parsed struct {
 		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
+							Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
+
 	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Choices) == 0 {
 		http.Error(w, "invalid backend response", http.StatusBadGateway)
 		return
