@@ -65,10 +65,11 @@
 </style>
 </head>
 <body>
-<div class="wrap">
+<canvas id="turtleMatrixCanvas" style="position:fixed;inset:0;pointer-events:none;z-index:0;"></canvas>
+<div class="wrap" style="position:relative;z-index:1;">
   <header>
     <div>
-      <h1>🐢 paged_proxy v3.1 — Universal Lego Block Cockpit</h1>
+      <h1><span style="cursor:pointer;" title="Replay Turtle Matrix" onclick="runTurtleMatrix()">🐢</span> paged_proxy v3.1 — Universal Lego Block Cockpit</h1>
       <div class="sub" id="profileSub">Active Profile: bonsai-27b-8gb · 16K VRAM -&gt; 262K Paged Context</div>
     </div>
     <div class="row">
@@ -83,6 +84,7 @@
   <div class="quickbar">
     <button class="danger" id="sleepBtn" onclick="sleeping ? wakeGPU() : sleepGPU()">Sleep GPU</button>
     <button class="danger" onclick="abortGeneration()">Abort Active Generation</button>
+    <button onclick="prebakeWorkspace()">Pre-bake Workspace</button>
     <button class="primary" onclick="jumpAskTurtle()">Ask Turtle 🐢</button>
     <span id="toast" style="font-size:12px;color:var(--warn);align-self:center;flex:1 1 180px;"></span>
   </div>
@@ -166,16 +168,17 @@
   <div id="tab2" class="tab-panel">
     <div class="grid-2">
       <div class="card">
-        <h2>🐢 Ask Turtle — Natural-Language Config Tuner</h2>
-        <div class="sub" style="margin-bottom:10px;">Describe a behavior issue in plain English (e.g. <code>stop pruning docker</code>, <code>forgetting earlier files</code>, <code>thinking too long</code>, <code>cutting off code</code>). Preview the diff before applying.</div>
+        <h2>🐢 Ask Turtle — Self-Tuning Config Advisor</h2>
+        <div class="sub" style="margin-bottom:8px;">Ask Turtle to diagnose a behavior issue and propose a live config patch (falls back to local rules if offline).</div>
         <div class="row" style="margin-bottom:8px;">
-          <input id="turtleQuery" type="text" style="flex:1;" placeholder="e.g. stop pruning docker or forgetting earlier files..." />
-          <button class="primary" onclick="askTurtle(false)">Preview Diff</button>
+          <input id="turtleQuery" type="text" style="flex:1;" placeholder="Ask Turtle to tune itself (e.g. 'thinking too long on HTML', 'planner timing out', 'stop pruning docker')..." />
+          <button class="primary" onclick="askTurtleSelfTune()">Ask Turtle to Tune</button>
         </div>
+        <label class="sub" style="margin:0 0 8px 0;display:inline-flex;align-items:center;gap:6px;"><input id="turtleIncludeLastRun" type="checkbox" checked /> Include Last Coder Run</label>
         <div id="turtlePreview" style="display:none;">
           <div class="sub" id="turtleSummary" style="color:var(--good);margin-bottom:6px;"></div>
           <pre id="turtleDiffBox"></pre>
-          <button class="good" onclick="askTurtle(true)">Confirm &amp; Save</button>
+          <button class="good" onclick="applyTurtleSelfTune()">✅ Apply Self-Tuning</button>
         </div>
       </div>
 
@@ -383,6 +386,24 @@
         <button onclick="exportCoderTrace()">Export Trace</button>
       </div>
 
+      <div id="coderJobSlider" class="row" style="display:none;overflow-x:auto;gap:8px;margin:8px 0;"></div>
+      <div id="coderJobDetail" class="sub" style="display:none;margin:0 0 8px 0;padding:8px 10px;background:var(--card2);border:1px solid var(--border);border-radius:6px;"></div>
+
+      <details id="coderInspirerBox" open style="margin-bottom:10px;border:1px solid var(--border);border-radius:6px;padding:8px 10px;background:var(--card2);">
+        <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--fg);">✨ Prompt Architect — Ask Turtle</summary>
+        <div id="inspirerChatLog" style="margin-top:8px;max-height:200px;overflow:auto;display:flex;flex-direction:column;gap:6px;font-size:12px;"></div>
+        <div class="row" style="margin-top:8px;">
+          <input id="inspirerInput" type="text" style="flex:1;" placeholder="Describe your coding goal and Turtle will architect a surgical prompt..." onkeydown="if(event.key==='Enter'){event.preventDefault();sendInspirerMsg();}" />
+          <button class="primary" onclick="sendInspirerMsg()">Send</button>
+          <button onclick="attachLastRunToInspirer()">Attach Last Run</button>
+          <button onclick="clearInspirerChat()">Clear</button>
+        </div>
+        <div id="inspirerActions" class="row" style="display:none;margin-top:8px;">
+          <button class="primary" onclick="loadMasterPrompt(false)">⬇ Load into Master Prompt</button>
+          <button class="good" onclick="loadMasterPrompt(true)">⚡ Load &amp; Run Now</button>
+        </div>
+      </details>
+
       <textarea id="coderPromptInput" rows="4" style="width:100%;font-family:inherit;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
     </div>
 
@@ -428,9 +449,6 @@
       </div>
     </details>
 
-    <div id="coderJobSlider" class="card" style="display:none;padding:10px 12px;margin-bottom:12px;"></div>
-    <div id="coderJobDetail" class="sub" style="display:none;margin:-6px 0 10px 0;padding:8px 10px;background:var(--card2);border:1px solid var(--border);border-radius:6px;"></div>
-
     <div id="coderFeed" style="display:flex;flex-direction:column;gap:8px;"></div>
   </div>
 
@@ -443,6 +461,9 @@
   let coderTraceMeta = { repo: '', model: '', prompt: '', startedAt: '' };
   let coderJobs = [];
   let coderSelectedJobId = '';
+  let inspirerMessages = [];
+  let lastMasterPrompt = '';
+  let pendingTurtlePatch = null;
 
   function escapeHtml(s) {
     return String(s == null ? '' : s)
@@ -476,7 +497,7 @@
       if (detailEl) { detailEl.style.display = 'none'; detailEl.textContent = ''; }
       return;
     }
-    el.style.display = 'block';
+    el.style.display = 'flex';
     const colorMap = {
       queued: 'var(--muted)',
       running: 'var(--accent)',
@@ -484,19 +505,28 @@
       done: 'var(--good)',
       failed: 'var(--bad)'
     };
-    el.innerHTML = `<div style="display:flex;overflow-x:auto;gap:8px;padding-bottom:2px;">` + jobs.map((j, i) => {
+    const iconMap = {
+      queued: '⏳',
+      running: '⚡',
+      retrying: '🔄',
+      done: '✅',
+      failed: '❌'
+    };
+    el.innerHTML = jobs.map((j, i) => {
       const st = (j.status || 'queued').toLowerCase();
       const col = colorMap[st] || 'var(--muted)';
+      const icon = iconMap[st] || '⏳';
+      const modeLabel = (j.mode || (j.require_edit === false ? 'read' : 'edit')).toUpperCase();
       const selBorder = coderSelectedJobId === j.id ? 'border-color:var(--accent);' : '';
       const meta = [j.target_file || '', j.line_hint ? ('L' + j.line_hint) : ''].filter(Boolean).join(' · ');
       return `<button type="button" onclick="selectCoderJob('${escapeHtml(j.id)}')" style="flex:0 0 auto;min-width:190px;max-width:260px;text-align:left;background:var(--card2);border:1px solid var(--border);${selBorder}border-radius:6px;padding:8px 10px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-          <span style="font-weight:700;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">#${i + 1} ${escapeHtml(j.title || j.id)}</span>
-          <span style="font-size:10px;font-weight:700;color:${col};border:1px solid ${col};border-radius:999px;padding:1px 6px;">${escapeHtml(st.toUpperCase())}</span>
+          <span style="font-weight:700;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${icon} #${i + 1} ${escapeHtml(j.title || j.id)}</span>
+          <span style="font-size:10px;font-weight:700;color:${col};border:1px solid ${col};border-radius:999px;padding:1px 6px;">${escapeHtml(modeLabel)}</span>
         </div>
         ${meta ? `<div style="font-size:10px;color:var(--muted);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(meta)}</div>` : ''}
       </button>`;
-    }).join('') + `</div>`;
+    }).join('');
     const active = jobs.find(j => j.id === coderSelectedJobId);
     if (detailEl && active && (active.last_error || active.summary)) {
       detailEl.style.display = 'block';
@@ -505,6 +535,85 @@
     } else if (detailEl) {
       detailEl.style.display = 'none';
       detailEl.textContent = '';
+    }
+  }
+
+  function buildLastCoderRunSummary() {
+    if (!Array.isArray(coderJobs) || !coderJobs.length) return '';
+    return coderJobs.map(j => {
+      const err = j.last_error ? ` | error: ${j.last_error}` : '';
+      const sum = j.summary ? ` | ${j.summary}` : '';
+      return `- ${j.id} [${(j.status || 'queued').toUpperCase()}] ${j.title} (${j.target_file || '-'})${err}${sum}`;
+    }).join('\n');
+  }
+
+  function renderInspirerChat() {
+    const log = $('inspirerChatLog');
+    if (!log) return;
+    log.innerHTML = inspirerMessages.map(m => {
+      const isUser = m.role === 'user';
+      const bg = isUser ? 'rgba(47,129,247,0.14)' : 'rgba(63,185,80,0.10)';
+      const lbl = isUser ? 'You' : 'Turtle Architect';
+      return `<div style="background:${bg};border:1px solid var(--border);border-radius:6px;padding:6px 8px;white-space:pre-wrap;"><strong>${lbl}:</strong> ${escapeHtml(m.content)}</div>`;
+    }).join('');
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function attachLastRunToInspirer() {
+    const summary = buildLastCoderRunSummary();
+    if (!summary) { toast('No last coder run jobs to attach.'); return; }
+    const inp = $('inspirerInput');
+    inp.value = (inp.value ? inp.value + '\n' : '') + 'Last run summary:\n' + summary;
+    inp.focus();
+  }
+
+  function clearInspirerChat() {
+    inspirerMessages = [];
+    lastMasterPrompt = '';
+    renderInspirerChat();
+    if ($('inspirerActions')) $('inspirerActions').style.display = 'none';
+  }
+
+  function loadMasterPrompt(runNow) {
+    if (!lastMasterPrompt) return;
+    $('coderPromptInput').value = lastMasterPrompt;
+    try { localStorage.setItem('coderPromptDraft', lastMasterPrompt); } catch (_) {}
+    if (runNow) startCoderRun();
+    else toast('Loaded into Master Prompt.');
+  }
+
+  async function sendInspirerMsg() {
+    const inp = $('inspirerInput');
+    const text = inp ? inp.value.trim() : '';
+    if (!text) return;
+    inp.value = '';
+    inspirerMessages.push({ role: 'user', content: text });
+    renderInspirerChat();
+    const repo = ($('coderRepoSelect') && $('coderRepoSelect').value) || '';
+    const model = ($('coderModelInput') && $('coderModelInput').value) || 'bonsai';
+    try {
+      const r = await fetch('/v1/coder/inspire', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo,
+          model,
+          purpose: 'architect',
+          last_run_summary: buildLastCoderRunSummary(),
+          messages: inspirerMessages
+        })
+      });
+      if (!r.ok) throw new Error(await r.text());
+      const d = await r.json();
+      inspirerMessages.push({ role: 'assistant', content: d.reply || '(empty response)' });
+      renderInspirerChat();
+      if (d.master_prompt) {
+        lastMasterPrompt = d.master_prompt;
+        if ($('inspirerActions')) $('inspirerActions').style.display = 'flex';
+      }
+    } catch (e) {
+      inspirerMessages.push({ role: 'assistant', content: 'Error: ' + e.message });
+      renderInspirerChat();
     }
   }
 
@@ -702,6 +811,14 @@
       coderCurThinkEl = null;
       coderCurTextEl = null;
       coderStepStart = Date.now();
+    } else if (ev.type === 'job_plan') {
+      coderJobs = Array.isArray(ev.jobs) ? ev.jobs : [];
+      renderJobQueue(coderJobs, 'coderJobSlider');
+    } else if (ev.type === 'job_update' && ev.job) {
+      const idx = coderJobs.findIndex(j => j.id === ev.job.id);
+      if (idx >= 0) coderJobs[idx] = ev.job;
+      else coderJobs.push(ev.job);
+      renderJobQueue(coderJobs, 'coderJobSlider');
     } else if (ev.type === 'think') {
       if (!coderCurThinkEl) {
         const card = appendCoderCard(`
@@ -816,8 +933,10 @@ function switchTab(tabId) {
 }
 
 function jumpAskTurtle() {
-  switchTab('tab2');
-  setTimeout(() => $('turtleQuery').focus(), 50);
+  switchTab('tab6');
+  const box = $('coderInspirerBox');
+  if (box) box.open = true;
+  setTimeout(() => { const inp = $('inspirerInput'); if (inp) inp.focus(); }, 60);
 }
 
 async function fetchStatus() {
@@ -1000,6 +1119,59 @@ async function askTurtle(apply) {
     await loadConfig();
     fetchStatus();
   }
+}
+
+function deepMergeObj(target, patch) {
+  const out = Object.assign({}, target);
+  for (const k of Object.keys(patch || {})) {
+    const pv = patch[k];
+    if (pv && typeof pv === 'object' && !Array.isArray(pv) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
+      out[k] = deepMergeObj(out[k], pv);
+    } else {
+      out[k] = pv;
+    }
+  }
+  return out;
+}
+
+async function askTurtleSelfTune() {
+  const query = $('turtleQuery').value.trim();
+  if (!query) return;
+  pendingTurtlePatch = null;
+  const includeRun = $('turtleIncludeLastRun') && $('turtleIncludeLastRun').checked;
+  const model = ($('coderModelInput') && $('coderModelInput').value) || 'bonsai';
+  try {
+    const r = await fetch('/v1/coder/inspire', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        purpose: 'self_tune',
+        last_run_summary: includeRun ? buildLastCoderRunSummary() : '',
+        messages: [{ role: 'user', content: query }]
+      })
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const d = await r.json();
+    $('turtlePreview').style.display = 'block';
+    $('turtleSummary').textContent = d.reply || 'Self-tuning suggestion ready.';
+    $('turtleDiffBox').textContent = d.config_patch || '{}';
+    if (d.config_patch) {
+      try { pendingTurtlePatch = JSON.parse(d.config_patch); } catch (_) { pendingTurtlePatch = null; }
+    }
+  } catch (_) {
+    await askTurtle(false);
+  }
+}
+
+async function applyTurtleSelfTune() {
+  if (!pendingTurtlePatch) { await askTurtle(true); return; }
+  if (!currentCfg) await loadConfig();
+  const merged = deepMergeObj(currentCfg, pendingTurtlePatch);
+  $('cfgBox').value = JSON.stringify(merged, null, 2);
+  await saveConfig();
+  pendingTurtlePatch = null;
+  toast('Self-tuning patch applied!');
 }
 
 async function requestUndoModal() {
@@ -1223,6 +1395,7 @@ async function deleteVaultSecret(name) {
 
 async function triggerNudge() { await fetch('/nudge', { method:'POST' }); toast('Pinball Nudge armed.'); }
 async function prebake() { await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'prebake'}) }); toast('Workspace pre-baked.'); fetchPages(); }
+async function prebakeWorkspace() { return prebake(); }
 async function evictPage(id) { await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'evict', id}) }); fetchPages(); }
 async function saveCheckpoint() {
   const name = prompt('Checkpoint name:', 'ckpt_' + Math.floor(Date.now()/1000));
@@ -1244,8 +1417,58 @@ async function abortGeneration() {
   fetchStatus();
 }
 
+let turtleMatrixRaf = 0;
+function runTurtleMatrix() {
+  const canvas = $('turtleMatrixCanvas');
+  if (!canvas) return;
+  if (turtleMatrixRaf) cancelAnimationFrame(turtleMatrixRaf);
+  const ctx = canvas.getContext('2d');
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth, h = window.innerHeight;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  canvas.style.width = w + 'px';
+  canvas.style.height = h + 'px';
+  canvas.style.opacity = '1';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const wrap = document.querySelector('.wrap');
+  const rect = wrap ? wrap.getBoundingClientRect() : { left: w * 0.1, right: w * 0.9 };
+  const colW = 18;
+  const cols = [];
+  for (let x = 4; x < rect.left - 8; x += colW) cols.push({ x, y: -Math.random() * h, spd: 2.5 + Math.random() * 4 });
+  for (let x = rect.right + 8; x < w - 12; x += colW) cols.push({ x, y: -Math.random() * h, spd: 2.5 + Math.random() * 4 });
+  if (!cols.length) { canvas.style.opacity = '0'; return; }
+  const glyphs = ['0', '1', 'A', 'F', '7', 'C', 'T', 'U', 'R', 'L', 'E', 'TURTLE', '🐢'];
+  const DURATION = 3800;
+  const start = performance.now();
+  ctx.font = 'bold 12px ui-monospace, monospace';
+  function frame(now) {
+    const elapsed = now - start;
+    if (elapsed >= DURATION) {
+      ctx.clearRect(0, 0, w, h);
+      canvas.style.opacity = '0';
+      turtleMatrixRaf = 0;
+      return;
+    }
+    if (elapsed > DURATION - 600) {
+      canvas.style.opacity = String(Math.max(0, (DURATION - elapsed) / 600));
+    }
+    ctx.fillStyle = 'rgba(13,17,23,0.18)';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#22c55e';
+    for (const c of cols) {
+      const g = Math.random() < 0.04 ? '🐢' : (Math.random() < 0.08 ? 'TURTLE' : glyphs[Math.floor(Math.random() * 11)]);
+      ctx.fillText(g, c.x, c.y);
+      c.y += c.spd * 3.2;
+      if (c.y > h + 20 && Math.random() > 0.92) c.y = -20;
+    }
+    turtleMatrixRaf = requestAnimationFrame(frame);
+  }
+  turtleMatrixRaf = requestAnimationFrame(frame);
+}
+
 function refreshAll() { fetchStatus(); fetchPages(); }
-initCoderPromptDraft(); loadConfig(); loadRepos().then(restoreCoderLastRun); connectPhaseSSE(); refreshAll(); setInterval(refreshAll, 2500);
+initCoderPromptDraft(); loadConfig(); loadRepos().then(restoreCoderLastRun); connectPhaseSSE(); refreshAll(); runTurtleMatrix(); setInterval(refreshAll, 2500);
 </script>
 </body>
 </html>

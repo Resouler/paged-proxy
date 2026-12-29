@@ -30,6 +30,7 @@ type JobTask struct {
 	LineHint     string   `json:"line_hint,omitempty"`
 	Instructions string   `json:"instructions"`
 	MustContain  []string `json:"must_contain,omitempty"`
+	Mode         string   `json:"mode,omitempty"`
 	RequireEdit  bool     `json:"require_edit"`
 	Attempts     int      `json:"attempts"`
 	MaxAttempts  int      `json:"max_attempts"`
@@ -287,6 +288,9 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 		s.unregisterActiveCancel(genID)
 		cancel()
 		s.gpuBusy.Store(false)
+		s.coderQueueDepth.Store(0)
+		s.activeMode.Store("idle")
+		s.setPhase("Idle", req.Model, beURL, 0)
 		s.lastGPUActivity.Store(time.Now().UnixNano())
 		q.Release()
 	}()
@@ -427,6 +431,9 @@ Behavioral Rules:
 		})
 	}
 
+	s.activeMode.Store("coder")
+	s.setPhase("Planning", req.Model, beURL, 0)
+	s.coderQueueDepth.Store(1)
 	emit("status", map[string]interface{}{
 		"phase":   "Planning job queue",
 		"step":    0,
@@ -507,6 +514,15 @@ Behavioral Rules:
 		jobIdx := pending[0]
 		pending = pending[1:]
 		job := &jobs[jobIdx]
+		completedJobs := 0
+		for _, j := range jobs {
+			if j.Status == "done" || j.Status == "failed" {
+				completedJobs++
+			}
+		}
+		s.activeMode.Store("coder")
+		s.setPhase(fmt.Sprintf("Job %d/%d", jobIdx+1, len(jobs)), req.Model, beURL, 0)
+		s.coderQueueDepth.Store(int64(len(jobs) - completedJobs))
 		job.Attempts++
 		if job.Attempts > 1 {
 			job.Status = "retrying"
@@ -948,6 +964,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		Title:        truncateRunes(prompt, 48),
 		TargetFile:   targetFile,
 		Instructions: prompt,
+		Mode:         "edit",
 		RequireEdit:  true,
 		MaxAttempts:  maxAttempts,
 		Status:       "queued",
@@ -963,7 +980,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	defer cancel()
 
 	structMap := scanStructuralLines(workDir, targetFile)
-	plannerSys := fmt.Sprintf("Do not read files or overthink. Output ONLY a raw JSON array of subtasks with require_edit: true. Fields: id, title, target_file, line_hint, instructions, must_contain (string array), require_edit (bool). No markdown prose.\n%s\n\nDecomposition Rules:\n%s", structMap, plannerStyle)
+	plannerSys := fmt.Sprintf("Do not read files or overthink. Output ONLY a raw JSON array of subtasks. Fields: id, title, target_file, line_hint, instructions, must_contain (string array), mode (\"edit\" or \"read\"), require_edit (bool). No markdown prose.\n%s\n\nDecomposition Rules:\n%s", structMap, plannerStyle)
 	reqBody, _ := json.Marshal(map[string]interface{}{
 		"model": model,
 		"messages": []map[string]string{
@@ -1033,6 +1050,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		LineHint     string          `json:"line_hint"`
 		Instructions string          `json:"instructions"`
 		MustContain  json.RawMessage `json:"must_contain"`
+		Mode         string          `json:"mode"`
 		RequireEdit  *bool           `json:"require_edit"`
 	}
 	rawJSON := strings.ReplaceAll(trimmed[start:], "\\'", "'")
@@ -1045,6 +1063,17 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		reqEdit := true
 		if it.RequireEdit != nil {
 			reqEdit = *it.RequireEdit
+		}
+		mode := strings.ToLower(strings.TrimSpace(it.Mode))
+		if mode == "read" || mode == "inspect" || mode == "verify" {
+			mode = "read"
+			reqEdit = false
+		} else if mode == "edit" {
+			reqEdit = true
+		} else if reqEdit {
+			mode = "edit"
+		} else {
+			mode = "read"
 		}
 		var mc []string
 		if len(it.MustContain) > 0 && string(it.MustContain) != "null" {
@@ -1062,6 +1091,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 			LineHint:     it.LineHint,
 			Instructions: it.Instructions,
 			MustContain:  mc,
+			Mode:         mode,
 			RequireEdit:  reqEdit,
 		})
 	}
@@ -1126,7 +1156,7 @@ var (
 
 func verifyJobTask(workDir string, task JobTask, beforeHash string) string {
 	if strings.TrimSpace(task.TargetFile) == "" {
-		if task.RequireEdit {
+		if task.RequireEdit && task.Mode != "read" {
 			return "target file was not modified"
 		}
 		return ""
@@ -1140,7 +1170,7 @@ func verifyJobTask(workDir string, task JobTask, beforeHash string) string {
 	}
 
 	afterHash := fileSHA256(full)
-	if task.RequireEdit && afterHash == beforeHash {
+	if task.RequireEdit && task.Mode != "read" && afterHash == beforeHash {
 		return fmt.Sprintf("0 edits applied to %s (stopped after reading)", task.TargetFile)
 	}
 
@@ -1601,4 +1631,185 @@ msgs = append(msgs[:2], msgs[dropEnd:]...)
 trimmed = true
 }
 return msgs, trimmed
+}
+
+
+type coderInspireMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type coderInspireReq struct {
+	Repo           string            `json:"repo"`
+	Model          string            `json:"model"`
+	Purpose        string            `json:"purpose"`
+	LastRunSummary string            `json:"last_run_summary"`
+	Messages       []coderInspireMsg `json:"messages"`
+}
+
+var (
+	masterPromptTagRe = regexp.MustCompile(`(?is)<master_prompt>\s*(.*?)\s*</master_prompt>`)
+	configPatchTagRe  = regexp.MustCompile(`(?is)<config_patch>\s*(.*?)\s*</config_patch>`)
+)
+
+func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req coderInspireReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		req.Model = "bonsai"
+	}
+	cfg := s.cfgStore.Get()
+	beURL, _, apiKey, _, _ := s.resolveRoute(cfg, req.Model)
+	upstream := beURL + "/v1/chat/completions"
+
+	if err := s.wd.EnsureAwake(r.Context()); err != nil {
+		http.Error(w, "wake failed: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	s.activeMode.Store("architect")
+	s.setPhase("Inspiring", req.Model, beURL, 0)
+	s.coderQueueDepth.Store(1)
+	defer func() {
+		s.coderQueueDepth.Store(0)
+		s.activeMode.Store("idle")
+		s.setPhase("Idle", req.Model, beURL, 0)
+	}()
+
+	purpose := strings.ToLower(strings.TrimSpace(req.Purpose))
+	var sysPrompt string
+	if purpose == "self_tune" {
+		sanitized := cfg
+		if sanitized.Security.TOTPSecret != "" {
+			sanitized.Security.TOTPSecret = "[CONFIGURED]"
+		}
+		cfgJSON, _ := json.MarshalIndent(sanitized, "", "  ")
+		sysPrompt = "You are Turtle, a self-tuning config advisor for paged_proxy. Diagnose the user's issue and output a concise explanation plus a minimal partial JSON config patch wrapped strictly in <config_patch>{...}</config_patch> tags.\n\nCurrent config JSON:\n" + string(cfgJSON)
+		if sSum := strings.TrimSpace(req.LastRunSummary); sSum != "" {
+			sysPrompt += "\n\nLast coder run summary:\n" + sSum
+		}
+	} else {
+		var ctxBuf strings.Builder
+		ctxBuf.WriteString("You are Turtle, a Prompt Architect for an 8GB VRAM surgical coding agent. Help the user craft a clear, concise, high-signal coding task prompt. Always wrap the ready-to-run prompt inside <master_prompt>...</master_prompt> tags.")
+		if strings.TrimSpace(req.Repo) != "" {
+			if workDir, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, req.Repo); err == nil {
+				var files []string
+				if entries, err := os.ReadDir(workDir); err == nil {
+					for _, e := range entries {
+						if strings.HasPrefix(e.Name(), ".") {
+							continue
+						}
+						name := e.Name()
+						if e.IsDir() {
+							name += "/"
+						}
+						files = append(files, name)
+						if len(files) >= 50 {
+							break
+						}
+					}
+				}
+				if len(files) > 0 {
+					ctxBuf.WriteString("\n\nWorkspace files (" + req.Repo + "): " + strings.Join(files, ", "))
+				}
+				lastUser := ""
+				for i := len(req.Messages) - 1; i >= 0; i-- {
+					if strings.EqualFold(req.Messages[i].Role, "user") {
+						lastUser = req.Messages[i].Content
+						break
+					}
+				}
+				if target := detectTargetFileFromPrompt(lastUser); target != "" {
+					if sm := scanStructuralLines(workDir, target); sm != "" {
+						ctxBuf.WriteString("\n" + sm)
+					}
+				}
+			}
+		}
+		if sSum := strings.TrimSpace(req.LastRunSummary); sSum != "" {
+			ctxBuf.WriteString("\n\nLast coder run summary:\n" + sSum)
+		}
+		sysPrompt = ctxBuf.String()
+	}
+
+	msgs := make([]map[string]string, 0, len(req.Messages)+1)
+	msgs = append(msgs, map[string]string{"role": "system", "content": sysPrompt})
+	for _, m := range req.Messages {
+		if strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		role := strings.TrimSpace(m.Role)
+		if role == "" {
+			role = "user"
+		}
+		msgs = append(msgs, map[string]string{"role": role, "content": m.Content})
+	}
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"model":       req.Model,
+		"messages":    msgs,
+		"max_tokens":  2048,
+		"temperature": 0.35,
+		"stream":      false,
+	})
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 180 * time.Second
+	}
+	client := &http.Client{Timeout: timeout}
+	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstream, bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if resp.StatusCode >= 400 {
+		http.Error(w, fmt.Sprintf("backend HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))), http.StatusBadGateway)
+		return
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Choices) == 0 {
+		http.Error(w, "invalid backend response", http.StatusBadGateway)
+		return
+	}
+	reply := stripThinkBlocks(parsed.Choices[0].Message.Content)
+	masterPrompt := ""
+	if m := masterPromptTagRe.FindStringSubmatch(reply); len(m) == 2 {
+		masterPrompt = strings.TrimSpace(m[1])
+	}
+	configPatch := ""
+	if m := configPatchTagRe.FindStringSubmatch(reply); len(m) == 2 {
+		configPatch = strings.TrimSpace(m[1])
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"reply":         reply,
+		"master_prompt": masterPrompt,
+		"config_patch":  configPatch,
+	})
 }
