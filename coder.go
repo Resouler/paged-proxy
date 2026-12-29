@@ -1035,7 +1035,8 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		MustContain  json.RawMessage `json:"must_contain"`
 		RequireEdit  *bool           `json:"require_edit"`
 	}
-	dec := json.NewDecoder(strings.NewReader(trimmed[start:]))
+	rawJSON := strings.ReplaceAll(trimmed[start:], "\\'", "'")
+	dec := json.NewDecoder(strings.NewReader(rawJSON))
 	if err := dec.Decode(&rawItems); err != nil || len(rawItems) == 0 {
 		return fallback, fmt.Sprintf("fallback: planner JSON parse failed (%v | %s)", err, truncateRunes(trimmed[start:], 80))
 	}
