@@ -193,6 +193,11 @@
           <input id="alertURL" type="text" style="flex:1;" placeholder="Webhook URL (e.g. https://ntfy.sh)" />
           <input id="alertTopic" type="text" style="width:180px;" placeholder="Topic / Chat ID" />
         </div>
+        <div class="row" style="margin-bottom:8px;">
+          <label class="sub" style="margin:0;flex:1;display:flex;gap:6px;align-items:center;">Workspaces Dir:
+            <input id="cfgWorkspacesDir" type="text" style="flex:1;" placeholder="workspaces" />
+          </label>
+        </div>
         <div class="row" style="margin-bottom:10px;">
           <label class="sub" style="margin:0;">Vault Unlock TTL (min, &gt;=5 floor):
             <input id="vaultTTLInput" type="number" min="5" style="width:80px;" value="60" />
@@ -360,6 +365,7 @@
         <button class="primary" id="coderRunBtn" onclick="startCoderRun()">▶ Run Task</button>
         <button class="danger" id="coderStopBtn" onclick="stopCoderRun()" disabled>■ Stop</button>
         <button onclick="clearCoderFeed()">Clear Feed</button>
+        <button onclick="exportCoderTrace()">Export Trace</button>
       </div>
 
       <textarea id="coderPromptInput" rows="4" style="width:100%;font-family:inherit;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
@@ -373,6 +379,8 @@
   let coderCurThinkEl = null;
   let coderCurTextEl = null;
   let coderStepStart = 0;
+  let coderTraceEvents = [];
+  let coderTraceMeta = { repo: '', model: '', prompt: '', startedAt: '' };
 
   function escapeHtml(s) {
     return String(s == null ? '' : s)
@@ -387,6 +395,58 @@
     $('coderFeed').innerHTML = '';
     coderCurThinkEl = null;
     coderCurTextEl = null;
+    coderTraceEvents = [];
+  }
+
+  function exportCoderTrace() {
+    if (!coderTraceEvents.length) {
+      toast('No coder trace events to export.');
+      return;
+    }
+    const lines = [
+      '# 8GB Coder Trace',
+      '',
+      `- **Repo:** ${coderTraceMeta.repo || '(unknown)'}`,
+      `- **Model:** ${coderTraceMeta.model || '(unknown)'}`,
+      `- **Started:** ${coderTraceMeta.startedAt || ''}`,
+      `- **Events:** ${coderTraceEvents.length}`,
+      '',
+      '## Prompt',
+      '',
+      coderTraceMeta.prompt || '',
+      '',
+      '## Event Log',
+      ''
+    ];
+    let curType = '', curStep = null, curBuf = '';
+    const flushBuf = () => {
+      if (!curType) return;
+      const hdr = curType === 'think' ? `### Thought (Step ${curStep || '?'})` : `### Assistant (Step ${curStep || '?'})`;
+      lines.push(hdr, '', curType === 'think' ? '```text\n' + curBuf + '\n```' : curBuf, '');
+      curType = ''; curStep = null; curBuf = '';
+    };
+    for (const ev of coderTraceEvents) {
+      if (ev.type === 'think' || ev.type === 'text') {
+        if (curType !== ev.type || curStep !== ev.step) { flushBuf(); curType = ev.type; curStep = ev.step; }
+        curBuf += ev.delta || '';
+        continue;
+      }
+      flushBuf();
+      if (ev.type === 'status') lines.push(`- **[${ev.ts}] Status:** ${ev.phase || ''}${ev.workdir ? ` (${ev.workdir})` : ''}`);
+      else if (ev.type === 'tool_start') lines.push(`### Tool Start: \`${ev.tool || ''}\` (Step ${ev.step || '?'})`, '```json', ev.args || '', '```', '');
+      else if (ev.type === 'tool_done') {
+        lines.push(`### Tool Done: \`${ev.tool || ''}\` (${ev.ok ? 'OK' : 'FAILED'}, Step ${ev.step || '?'})`, '', ev.summary || '');
+        if (ev.diff) lines.push('', '```diff', ev.diff, '```');
+        lines.push('');
+      } else if (ev.type === 'error') lines.push('### Error', '', ev.message || '', '');
+      else if (ev.type === 'done') lines.push(`- **[${ev.ts}] Done:** ${ev.reason || 'done'}${ev.steps != null ? ` (${ev.steps} steps)` : ''}`);
+      else lines.push(`- **[${ev.ts}] ${ev.type}:** ${JSON.stringify(ev)}`);
+    }
+    flushBuf();
+    const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = 'coder-trace.md';
+    document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
   }
 
   function appendCoderCard(html) {
@@ -414,6 +474,7 @@
     const model = ($('coderModelInput').value || 'bonsai').trim();
 
     clearCoderFeed();
+    coderTraceMeta = { repo, model, prompt, startedAt: new Date().toISOString() };
     $('coderRunBtn').disabled = true;
     $('coderStopBtn').disabled = false;
     $('coderStatusPill').textContent = '● Connecting...';
@@ -460,6 +521,7 @@
   }
 
   function handleCoderEvent(ev) {
+    coderTraceEvents.push({ ts: new Date().toISOString(), ...ev });
     const pill = $('coderStatusPill');
     if (ev.type === 'status') {
       pill.textContent = '● ' + (ev.phase || 'Working');
@@ -683,6 +745,9 @@ async function loadConfig() {
   if (currentCfg.security) {
     $('vaultTTLInput').value = currentCfg.security.vault_unlock_ttl_minutes || 60;
   }
+  if ($('cfgWorkspacesDir')) {
+    $('cfgWorkspacesDir').value = currentCfg.workspaces_dir || 'workspaces';
+  }
   renderProfilesAndRoutes(currentCfg);
 }
 
@@ -717,9 +782,13 @@ async function saveConfig() {
     if (!r.ok) throw new Error(await r.text());
     currentCfg = await r.json();
     $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
+    if ($('cfgWorkspacesDir')) {
+      $('cfgWorkspacesDir').value = currentCfg.workspaces_dir || 'workspaces';
+    }
     renderProfilesAndRoutes(currentCfg);
     toast('Config saved & hot-reloaded.');
     fetchStatus();
+    loadRepos();
   } catch (e) {
     toast('Config error: ' + e.message);
   }
@@ -732,6 +801,9 @@ async function applyQuickTuning() {
   currentCfg.alerts.webhook_url = $('alertURL').value.trim();
   currentCfg.alerts.topic = $('alertTopic').value.trim();
   currentCfg.security.vault_unlock_ttl_minutes = Math.max(5, parseInt($('vaultTTLInput').value || '60', 10));
+  if ($('cfgWorkspacesDir')) {
+    currentCfg.workspaces_dir = $('cfgWorkspacesDir').value.trim() || 'workspaces';
+  }
   $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
   await saveConfig();
 }

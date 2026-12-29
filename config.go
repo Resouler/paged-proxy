@@ -360,7 +360,8 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 	if cfg.MaxCachedWorkspaces <= 0 {
 		cfg.MaxCachedWorkspaces = def.MaxCachedWorkspaces
 	}
-	if strings.TrimSpace(cfg.WorkspacesDir) == "" {
+	cfg.WorkspacesDir = strings.TrimSpace(cfg.WorkspacesDir)
+	if cfg.WorkspacesDir == "" {
 		cfg.WorkspacesDir = def.WorkspacesDir
 	}
 	if len(cfg.Profiles) == 0 {
@@ -637,6 +638,9 @@ func (cs *ConfigStore) Get() ProxyConfig {
 
 func (cs *ConfigStore) Save(newCfg ProxyConfig) error {
 	norm := normalizeConfig(newCfg)
+	if err := os.MkdirAll(norm.WorkspacesDir, 0755); err != nil {
+		return err
+	}
 	raw, err := json.MarshalIndent(norm, "", "  ")
 	if err != nil {
 		return err

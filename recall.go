@@ -140,9 +140,12 @@ func (pm *PageManager) ScoreBM25Recall(query string, cfg ProxyConfig) (RecallMat
 
 	best := cands[0]
 	maxChars := cfg.V3Part2.BM25CrossPageRecall.MaxInjectedTokens * 3
+	if maxChars <= 0 {
+		return RecallMatch{}, false
+	}
 	snippet := strings.TrimSpace(best.doc.text)
-	if len(snippet) > maxChars {
-		snippet = snippet[:maxChars]
+	if r := []rune(snippet); len(r) > maxChars {
+		snippet = string(r[:maxChars])
 	}
 	block := fmt.Sprintf("[Recalled Context from Page %s (%s, bm25=%.2f)]\n%s", best.doc.id, best.doc.label, best.score, snippet)
 	return RecallMatch{

@@ -138,9 +138,9 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 		q.Release()
 	}()
 
-	envHint := "Windows PowerShell"
+	envRule := "Environment: Windows PowerShell. NEVER use Unix commands (grep, wc, ls, head, sed, &&) in run_cmd; use scan_file and read_lines for all file searches."
 	if runtime.GOOS != "windows" {
-		envHint = runtime.GOOS + " bash"
+		envRule = fmt.Sprintf("Environment: %s bash. Use scan_file and read_lines for all file searches.", runtime.GOOS)
 	}
 	var rootFiles []string
 	if entries, err := os.ReadDir(workDir); err == nil {
@@ -163,7 +163,8 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 	}	
 
 	sysPrompt := fmt.Sprintf(`You are a fast, surgical coding agent running on an 8GB VRAM GPU (16K context window).
-Workspace: %s (%s).%s
+Workspace: %s.%s
+%s
 You have ONLY 5 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
 2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
@@ -173,7 +174,7 @@ You have ONLY 5 tools:
 
 Rules:
 - Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.
-- Do NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly.`, workDir, envHint, fileListHint)
+- Do NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly.`, workDir, fileListHint, envRule)
 
 	tools := []map[string]interface{}{
 		{
@@ -540,6 +541,30 @@ func (s *ProxyServer) execCoderTool(ctx context.Context, workDir, name, rawArgs 
 	if args == nil {
 		args = map[string]interface{}{}
 	}
+	var leakedParams map[string]string
+	for k, v := range args {
+		sv, ok := v.(string)
+		if !ok || !strings.Contains(sv, "</parameter>") {
+			continue
+		}
+		prefix, rest, _ := strings.Cut(sv, "</parameter>")
+		args[k] = prefix
+		for _, m := range coderXMLParamRe.FindAllStringSubmatch(rest, -1) {
+			if len(m) == 3 {
+				if leakedParams == nil {
+					leakedParams = map[string]string{}
+				}
+				if pk := strings.TrimSpace(m[1]); pk != "" {
+					leakedParams[pk] = m[2]
+				}
+			}
+		}
+	}
+	for pk, pv := range leakedParams {
+		if cur, exists := args[pk]; !exists || strings.TrimSpace(fmt.Sprintf("%v", cur)) == "" {
+			args[pk] = pv
+		}
+	}
 getStr := func(keys ...string) string {
 for _, k := range keys {
 if v, ok := args[k]; ok && v != nil {
@@ -846,6 +871,7 @@ return a
 return b
 }
 var coderLinePrefixRe = regexp.MustCompile(`(?m)^L\d+:\s?`)
+var coderXMLParamRe = regexp.MustCompile(`(?s)<parameter=([A-Za-z0-9_]+)>(.*?)</parameter>`)
 func stripCoderLinePrefixes(s string) string {
 return coderLinePrefixRe.ReplaceAllString(s, "")
 }
@@ -887,6 +913,25 @@ s += coderMsgChars(m)
 return s
 }
 trimmed := false
+for i := 2; i < len(msgs)-2 && total() > maxChars; i++ {
+if msgs[i]["role"] != "tool" {
+continue
+}
+body, ok := msgs[i]["content"].(string)
+if !ok {
+continue
+}
+if idx := strings.LastIndex(body, "[File stats:"); idx >= 0 {
+header := strings.TrimSpace(body[idx:])
+if nl := strings.IndexByte(header, '\n'); nl >= 0 {
+header = strings.TrimSpace(header[:nl])
+}
+if body != header {
+msgs[i]["content"] = header
+trimmed = true
+}
+}
+}
 for len(msgs) > 4 && total() > maxChars {
 dropEnd := 3
 if msgs[2]["role"] == "assistant" {

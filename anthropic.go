@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -197,17 +198,32 @@ func (s *ProxyServer) handleAnthropicMessages(w http.ResponseWriter, r *http.Req
 	}
 
 	// Streaming Anthropic SSE adapter via loopback pipe.
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	done := make(chan struct{})
+	sw := &streamPipeWriter{
+		header:  make(http.Header),
+		pw:      pw,
+		decided: make(chan struct{}),
+	}
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawOAI))
+	go func() {
+		defer close(done)
+		defer pw.Close()
+		defer sw.markDecided(http.StatusOK)
+		s.handleChatCompletions(sw, req)
+	}()
+
+	<-sw.decided
+	if sw.code >= 400 {
+		<-done
+		http.Error(w, strings.TrimSpace(sw.errBuf.String()), sw.code)
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	flusher, _ := w.(http.Flusher)
-
-	pr, pw := io.Pipe()
-	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawOAI))
-	go func() {
-		sw := &streamPipeWriter{header: make(http.Header), pw: pw}
-		s.handleChatCompletions(sw, req)
-		_ = pw.Close()
-	}()
 
 	emitAnthropicEvent(w, flusher, "message_start", map[string]interface{}{
 		"type":    "message_start",
@@ -218,6 +234,7 @@ func (s *ProxyServer) handleAnthropicMessages(w http.ResponseWriter, r *http.Req
 	})
 
 	sc := bufio.NewScanner(pr)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		ln := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(ln, "data: ") {
@@ -262,11 +279,28 @@ func (m *memoryResponseRecorder) Write(p []byte) (int, error) { return m.body.Wr
 func (m *memoryResponseRecorder) WriteHeader(c int)           { m.code = c }
 
 type streamPipeWriter struct {
-	header http.Header
-	pw     *io.PipeWriter
+	header  http.Header
+	pw      *io.PipeWriter
+	code    int
+	errBuf  bytes.Buffer
+	decided chan struct{}
+	once    sync.Once
 }
 
-func (s *streamPipeWriter) Header() http.Header         { return s.header }
-func (s *streamPipeWriter) Write(p []byte) (int, error) { return s.pw.Write(p) }
-func (s *streamPipeWriter) WriteHeader(int)             {}
-func (s *streamPipeWriter) Flush()                      {}
+func (s *streamPipeWriter) markDecided(code int) {
+	s.once.Do(func() {
+		s.code = code
+		close(s.decided)
+	})
+}
+
+func (s *streamPipeWriter) Header() http.Header { return s.header }
+func (s *streamPipeWriter) Write(p []byte) (int, error) {
+	s.markDecided(http.StatusOK)
+	if s.code >= 400 {
+		return s.errBuf.Write(p)
+	}
+	return s.pw.Write(p)
+}
+func (s *streamPipeWriter) WriteHeader(code int) { s.markDecided(code) }
+func (s *streamPipeWriter) Flush()               {}

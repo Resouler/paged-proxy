@@ -98,12 +98,16 @@ func (wd *Watchdog) EnsureAwake(ctx context.Context) error {
 	cfg := wd.cfgStore.Get()
 	wd.mu.Lock()
 	defer wd.mu.Unlock()
-	wd.sleeping.Store(false)
 	if strings.TrimSpace(cfg.V3Part2.ServerExe) == "" {
+		wd.sleeping.Store(false)
 		log.Printf("[watchdog] Waking proxy state (external llama-server)")
 		return nil
 	}
-	return wd.spawnAndWaitLocked(ctx, cfg)
+	if err := wd.spawnAndWaitLocked(ctx, cfg); err != nil {
+		return err
+	}
+	wd.sleeping.Store(false)
+	return nil
 }
 
 func (wd *Watchdog) spawnAndWaitLocked(ctx context.Context, cfg ProxyConfig) error {
@@ -155,7 +159,7 @@ func (wd *Watchdog) StartLoop(ctx context.Context) {
 				wd.SleepGPU("idle_timeout")
 				continue
 			}
-			if strings.TrimSpace(cfg.V3Part2.ServerExe) == "" {
+			if strings.TrimSpace(cfg.V3Part2.ServerExe) == "" || strings.TrimSpace(cfg.Backend) == "" || strings.EqualFold(cfg.Backend, "auto") {
 				continue
 			}
 			client := &http.Client{Timeout: 2 * time.Second}
@@ -166,10 +170,20 @@ func (wd *Watchdog) StartLoop(ctx context.Context) {
 			}
 			if !healthy {
 				log.Printf("[watchdog] Backend unhealthy; attempting respawn after %v", backoff)
-				time.Sleep(backoff)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
 				wd.mu.Lock()
-				wd.cmd = nil
-				_ = wd.spawnAndWaitLocked(ctx, cfg)
+				if !wd.sleeping.Load() {
+					if wd.cmd != nil && wd.cmd.Process != nil {
+						_ = wd.cmd.Process.Kill()
+						_, _ = wd.cmd.Process.Wait()
+						wd.cmd = nil
+					}
+					_ = wd.spawnAndWaitLocked(ctx, cfg)
+				}
 				wd.mu.Unlock()
 				if backoff < 30*time.Second {
 					backoff *= 2
@@ -189,6 +203,22 @@ func (wd *Watchdog) WriteDebugBundleZip(w io.Writer, statusSnapshot map[string]i
 	if cfg.SimulacrumOracle.APIKeyEnv != "" {
 		cfg.SimulacrumOracle.APIKeyEnv = "[REDACTED]"
 	}
+	if cfg.Security.TOTPSecret != "" {
+		cfg.Security.TOTPSecret = "[REDACTED]"
+	}
+	if cfg.Alerts.WebhookURL != "" {
+		cfg.Alerts.WebhookURL = "[REDACTED]"
+	}
+	if len(cfg.Routes) > 0 {
+		routesCopy := make([]RouteRule, len(cfg.Routes))
+		copy(routesCopy, cfg.Routes)
+		for i := range routesCopy {
+			if routesCopy[i].APIKey != "" {
+				routesCopy[i].APIKey = "[REDACTED]"
+			}
+		}
+		cfg.Routes = routesCopy
+	}
 	if rawCfg, err := json.MarshalIndent(cfg, "", "  "); err == nil {
 		if f, cErr := zw.Create("paged_proxy_redacted.json"); cErr == nil {
 			_, _ = f.Write(rawCfg)
@@ -200,7 +230,9 @@ func (wd *Watchdog) WriteDebugBundleZip(w io.Writer, statusSnapshot map[string]i
 		}
 	}
 	gpuOut := []byte("nvidia-smi unavailable")
-	if out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu", "--format=csv,noheader").Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
+	gctx, gcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer gcancel()
+	if out, err := exec.CommandContext(gctx, "nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu", "--format=csv,noheader").Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
 		gpuOut = out
 	}
 	if f, cErr := zw.Create("gpu_telemetry.txt"); cErr == nil {

@@ -13,6 +13,7 @@ import (
 
 func drawTurtle(size int) *image.NRGBA {
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	// 16x16 pixel-art turtle grid: '.'=transparent, 'S'=shell dark, 'G'=shell bright, 'L'=skin/legs/head, 'E'=eye
 	art := []string{
 		"................",
 		"................",
@@ -32,9 +33,9 @@ func drawTurtle(size int) *image.NRGBA {
 		"................",
 	}
 	palette := map[byte]color.NRGBA{
-		'G': {R: 46, G: 204, B: 113, A: 255},
-		'S': {R: 26, G: 138, B: 74, A: 255},
-		'L': {R: 125, G: 226, B: 162, A: 255},
+		'G': {R: 46, G: 204, B: 113, A: 255},  // emerald shell
+		'S': {R: 26, G: 138, B: 74, A: 255},   // shell trim
+		'L': {R: 125, G: 226, B: 162, A: 255}, // head & flippers
 	}
 	scale := size / 16
 	if scale < 1 {
@@ -46,6 +47,7 @@ func drawTurtle(size int) *image.NRGBA {
 			if !ok {
 				continue
 			}
+			// Eye pixel on head
 			if y == 7 && x == 14 {
 				c = color.NRGBA{R: 15, G: 23, B: 42, A: 255}
 			}
@@ -67,9 +69,9 @@ func buildICO(sizes []int) []byte {
 		pngs = append(pngs, buf.Bytes())
 	}
 	var out bytes.Buffer
-	_ = binary.Write(&out, binary.LittleEndian, uint16(0))
-	_ = binary.Write(&out, binary.LittleEndian, uint16(1))
-	_ = binary.Write(&out, binary.LittleEndian, uint16(len(sizes)))
+	_ = binary.Write(&out, binary.LittleEndian, uint16(0))            // reserved
+	_ = binary.Write(&out, binary.LittleEndian, uint16(1))            // type: ICON
+	_ = binary.Write(&out, binary.LittleEndian, uint16(len(sizes)))   // count
 	offset := uint32(6 + 16*len(sizes))
 	for i, sz := range sizes {
 		w := byte(sz)
@@ -78,12 +80,12 @@ func buildICO(sizes []int) []byte {
 		}
 		out.WriteByte(w)
 		out.WriteByte(w)
-		out.WriteByte(0)
-		out.WriteByte(0)
-		_ = binary.Write(&out, binary.LittleEndian, uint16(1))
-		_ = binary.Write(&out, binary.LittleEndian, uint16(32))
-		_ = binary.Write(&out, binary.LittleEndian, uint32(len(pngs[i])))
-		_ = binary.Write(&out, binary.LittleEndian, offset)
+		out.WriteByte(0) // palette
+		out.WriteByte(0) // reserved
+		_ = binary.Write(&out, binary.LittleEndian, uint16(1))             // color planes
+		_ = binary.Write(&out, binary.LittleEndian, uint16(32))            // bpp
+		_ = binary.Write(&out, binary.LittleEndian, uint32(len(pngs[i])))  // data size
+		_ = binary.Write(&out, binary.LittleEndian, offset)                // data offset
 		offset += uint32(len(pngs[i]))
 	}
 	for _, p := range pngs {
@@ -92,7 +94,9 @@ func buildICO(sizes []int) []byte {
 	return out.Bytes()
 }
 
+// buildRsrcSyso wraps an .ico into a minimal x86_64 Windows COFF .rsrc object file.
 func buildRsrcSyso(ico []byte) []byte {
+	// Parse ICONDIR entries from ico
 	count := int(binary.LittleEndian.Uint16(ico[4:6]))
 	type dirEntry struct {
 		header []byte
@@ -114,10 +118,17 @@ func buildRsrcSyso(ico []byte) []byte {
 	_ = binary.Write(&grp, binary.LittleEndian, uint16(count))
 	for i, e := range entries {
 		grp.Write(e.header)
-		_ = binary.Write(&grp, binary.LittleEndian, uint16(i+1))
+		_ = binary.Write(&grp, binary.LittleEndian, uint16(i+1)) // RT_ICON ID 1..N
 	}
 	grpBytes := grp.Bytes()
 
+	// Build .rsrc section:
+	// Root dir (2 types: RT_ICON=3, RT_GROUP_ICON=14)
+	// Type 3 dir (count entries: IDs 1..N)
+	// Type 14 dir (1 entry: ID 1)
+	// Leaf dirs (count + 1)
+	// Data entries (count + 1)
+	// Raw payloads (entries[0..count-1].data + grpBytes)
 	rootSize := 16 + 2*8
 	type3Size := 16 + count*8
 	type14Size := 16 + 1*8
@@ -143,25 +154,30 @@ func buildRsrcSyso(ico []byte) []byte {
 		_ = binary.Write(&rsrc, binary.LittleEndian, sub)
 	}
 
+	// Root
 	writeDir(2)
 	writeEntry(3, uint32(rootSize), true)
 	writeEntry(14, uint32(rootSize+type3Size), true)
 
+	// Type 3 (RT_ICON)
 	writeDir(count)
 	leafBase := uint32(rootSize + type3Size + type14Size)
 	for i := 0; i < count; i++ {
 		writeEntry(uint32(i+1), leafBase+uint32(i*24), true)
 	}
 
+	// Type 14 (RT_GROUP_ICON)
 	writeDir(1)
 	writeEntry(1, leafBase+uint32(count*24), true)
 
+	// Language leaves (lang=0x0409)
 	dataEntryBase := leafBase + uint32(leavesSize)
 	for i := 0; i < totalLeaves; i++ {
 		writeDir(1)
 		writeEntry(0x0409, dataEntryBase+uint32(i*16), false)
 	}
 
+	// Resource Data Entries (RVAs relative to .rsrc section start)
 	payloadOff := headerTotal
 	for _, e := range entries {
 		_ = binary.Write(&rsrc, binary.LittleEndian, payloadOff)
@@ -175,37 +191,38 @@ func buildRsrcSyso(ico []byte) []byte {
 	_ = binary.Write(&rsrc, binary.LittleEndian, uint32(0))
 	_ = binary.Write(&rsrc, binary.LittleEndian, uint32(0))
 
+	// Payloads
 	for _, e := range entries {
 		rsrc.Write(e.data)
 	}
 	rsrc.Write(grpBytes)
 	rsrcBytes := rsrc.Bytes()
 
+	// Relocations for the (count+1) DataEntry RVAs
 	numRelocs := uint16(totalLeaves)
 	relocOff := uint32(20 + 40 + len(rsrcBytes))
-	symTabOff := relocOff + uint32(numRelocs)*10
 
 	var coff bytes.Buffer
 	// COFF Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664)
 	_ = binary.Write(&coff, binary.LittleEndian, uint16(0x8664))
-	_ = binary.Write(&coff, binary.LittleEndian, uint16(1))         // NumberOfSections
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))         // TimeDateStamp
-	_ = binary.Write(&coff, binary.LittleEndian, symTabOff)         // PointerToSymbolTable
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(1))         // NumberOfSymbols = 1 (.rsrc)
-	_ = binary.Write(&coff, binary.LittleEndian, uint16(0))         // SizeOfOptionalHeader
-	_ = binary.Write(&coff, binary.LittleEndian, uint16(0))         // Characteristics
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(1)) // NumberOfSections
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // TimeDateStamp
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // PointerToSymbolTable
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // NumberOfSymbols
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0)) // SizeOfOptionalHeader
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0)) // Characteristics
 
 	// Section Header: ".rsrc\x00\x00\x00"
 	coff.Write([]byte{'.', 'r', 's', 'r', 'c', 0, 0, 0})
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))              // VirtualSize
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))              // VirtualAddress
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(len(rsrcBytes))) // SizeOfRawData
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(20+40))          // PointerToRawData
-	_ = binary.Write(&coff, binary.LittleEndian, relocOff)               // PointerToRelocations
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))              // PointerToLinenumbers
-	_ = binary.Write(&coff, binary.LittleEndian, numRelocs)              // NumberOfRelocations
-	_ = binary.Write(&coff, binary.LittleEndian, uint16(0))              // NumberOfLinenumbers
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0x40000040))     // INITIALIZED_DATA | MEM_READ
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))               // VirtualSize
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))               // VirtualAddress
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(len(rsrcBytes)))  // SizeOfRawData
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(20+40))           // PointerToRawData
+	_ = binary.Write(&coff, binary.LittleEndian, relocOff)                // PointerToRelocations
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))               // PointerToLinenumbers
+	_ = binary.Write(&coff, binary.LittleEndian, numRelocs)               // NumberOfRelocations
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0))               // NumberOfLinenumbers
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0x40000040))      // INITIALIZED_DATA | MEM_READ
 
 	coff.Write(rsrcBytes)
 
@@ -215,18 +232,6 @@ func buildRsrcSyso(ico []byte) []byte {
 		_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // symbol table index 0 (.rsrc)
 		_ = binary.Write(&coff, binary.LittleEndian, uint16(0x0003))
 	}
-
-	// COFF Symbol Table Entry 0: ".rsrc" section symbol (18 bytes)
-	coff.Write([]byte{'.', 'r', 's', 'r', 'c', 0, 0, 0})
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // Value = 0
-	_ = binary.Write(&coff, binary.LittleEndian, int16(1))  // SectionNumber = 1 (.rsrc)
-	_ = binary.Write(&coff, binary.LittleEndian, uint16(0)) // Type
-	coff.WriteByte(3)                                       // StorageClass = IMAGE_SYM_CLASS_STATIC
-	coff.WriteByte(0)                                       // NumberOfAuxSymbols = 0
-
-	// COFF String Table Size (4 bytes minimum = 4)
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(4))
-
 	return coff.Bytes()
 }
 
