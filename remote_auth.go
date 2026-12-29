@@ -137,10 +137,6 @@ func IsLocalhostRequest(r *http.Request) bool {
 }
 
 func clientKeyForRateLimit(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
-	}
 	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return h
 	}
@@ -151,6 +147,13 @@ func (am *RemoteAuthManager) checkAndRecordAttempt(clientKey string, ok bool) (l
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	now := time.Now()
+	if len(am.attempts) > 64 {
+		for k, v := range am.attempts {
+			if now.After(v.lockedUntil) && now.Sub(v.lastAttempt) > 10*time.Minute {
+				delete(am.attempts, k)
+			}
+		}
+	}
 	st, exists := am.attempts[clientKey]
 	if !exists {
 		st = &rateLimitState{}
@@ -199,7 +202,15 @@ func (am *RemoteAuthManager) createSessionToken() string {
 	full := tokenID + "." + sig
 
 	am.mu.Lock()
-	am.sessions[full] = time.Now().Add(24 * time.Hour)
+	now := time.Now()
+	if len(am.sessions) > 64 {
+		for k, exp := range am.sessions {
+			if now.After(exp) {
+				delete(am.sessions, k)
+			}
+		}
+	}
+	am.sessions[full] = now.Add(24 * time.Hour)
 	am.mu.Unlock()
 	return full
 }
@@ -240,7 +251,7 @@ func (am *RemoteAuthManager) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.Path == "/v1/2fa/verify" || r.URL.Path == "/health" {
+		if r.URL.Path == "/v1/2fa/verify" || r.URL.Path == "/health" || r.URL.Path == "/manifest.json" {
 			next.ServeHTTP(w, r)
 			return
 		}

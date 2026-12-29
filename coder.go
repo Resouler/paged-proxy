@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ type coderSessionState struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	active bool
+	runID  uint64
 }
 
 var activeCoder = &coderSessionState{}
@@ -78,60 +81,99 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 		req.Model = "bonsai"
 	}
 
-	workDir := ""
-	if req.Repo != "" {
-		cand := filepath.Join("workspaces", filepath.Base(req.Repo))
-		if info, err := os.Stat(cand); err == nil && info.IsDir() {
-			workDir, _ = filepath.Abs(cand)
-		}
+	cfg := s.cfgStore.Get()
+	if strings.TrimSpace(req.Repo) == "" {
+		http.Error(w, "repo required", http.StatusBadRequest)
+		return
 	}
-	if workDir == "" {
-		workDir, _ = os.Getwd()
+	workDir, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, req.Repo)
+	if err != nil {
+		http.Error(w, "invalid repo: "+err.Error(), http.StatusBadRequest)
+		return
 	}
-
-	s.pm.mu.Lock()
-	s.pm.activeWorkDir = workDir
-	s.pm.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(r.Context())
-	activeCoder.mu.Lock()
-	if activeCoder.cancel != nil {
-		activeCoder.cancel()
+	if info, statErr := os.Stat(workDir); statErr != nil || !info.IsDir() {
+		http.Error(w, "workspace repo not found: "+req.Repo, http.StatusBadRequest)
+		return
 	}
-	activeCoder.cancel = cancel
-	activeCoder.active = true
-	activeCoder.mu.Unlock()
-	defer func() {
-		activeCoder.mu.Lock()
-		activeCoder.active = false
-		activeCoder.cancel = nil
-		activeCoder.mu.Unlock()
-	}()
+	beURL, _, apiKey, _, prof := s.resolveRoute(cfg, req.Model)
+	upstream := beURL + "/v1/chat/completions"
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	flusher, _ := w.(http.Flusher)
 
-	cfg := s.cfgStore.Get()
-	upstream := strings.TrimRight(cfg.Backend, "/") + "/v1/chat/completions"
+	if err := s.wd.EnsureAwake(r.Context()); err != nil {
+		emitCoderEvent(w, flusher, "error", map[string]interface{}{"message": "wake failed: " + err.Error()})
+		return
+	}
+	q := s.queueForBackend(beURL)
+	if !q.Acquire(r.Context()) {
+		emitCoderEvent(w, flusher, "error", map[string]interface{}{"message": "cancelled while queued"})
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	genID := s.registerActiveCancel(cancel)
+	s.gpuBusy.Store(true)
+	activeCoder.mu.Lock()
+	if activeCoder.cancel != nil {
+		activeCoder.cancel()
+	}
+	activeCoder.runID++
+	myRunID := activeCoder.runID
+	activeCoder.cancel = cancel
+	activeCoder.active = true
+	activeCoder.mu.Unlock()
+	defer func() {
+		activeCoder.mu.Lock()
+		if activeCoder.runID == myRunID {
+			activeCoder.active = false
+			activeCoder.cancel = nil
+		}
+		activeCoder.mu.Unlock()
+		s.unregisterActiveCancel(genID)
+		cancel()
+		s.gpuBusy.Store(false)
+		s.lastGPUActivity.Store(time.Now().UnixNano())
+		q.Release()
+	}()
 
 	envHint := "Windows PowerShell"
 	if runtime.GOOS != "windows" {
 		envHint = runtime.GOOS + " bash"
 	}
+	var rootFiles []string
+	if entries, err := os.ReadDir(workDir); err == nil {
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), ".") {
+				name := e.Name()
+				if e.IsDir() {
+					name += "/"
+				}
+				rootFiles = append(rootFiles, name)
+				if len(rootFiles) >= 40 {
+					break
+				}
+			}
+		}
+	}
+	fileListHint := ""
+	if len(rootFiles) > 0 {
+		fileListHint = "\nTop-level files: " + strings.Join(rootFiles, ", ")
+	}	
 
 	sysPrompt := fmt.Sprintf(`You are a fast, surgical coding agent running on an 8GB VRAM GPU (16K context window).
-Workspace: %s (%s).
-You have ONLY 4 tools:
+Workspace: %s (%s).%s
+You have ONLY 5 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
 2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
-3. patch_file(path, old_text, new_text) — replace an exact block in a file.
-4. run_cmd(command) — run a shell command in the workspace.
+3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
+4. patch_file(path, old_text, new_text) — replace an exact block in a file (do NOT include L<num>: prefixes).
+5. run_cmd(command) — run a shell command in the workspace.
 
 Rules:
-- Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply patch_file.
-- Do NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete patch_file edits quickly.`, workDir, envHint)
+- Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.
+- Do NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly.`, workDir, envHint, fileListHint)
 
 	tools := []map[string]interface{}{
 		{
@@ -168,8 +210,25 @@ Rules:
 		{
 			"type": "function",
 			"function": map[string]interface{}{
+				"name":        "replace_lines",
+				"description": "Replace 1-indexed inclusive lines [start_line..end_line] in a workspace file with new_text (empty string deletes those lines).",
+				"parameters": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"path":       map[string]string{"type": "string", "description": "Relative file path"},
+						"start_line": map[string]string{"type": "integer", "description": "1-indexed first line to replace"},
+						"end_line":   map[string]string{"type": "integer", "description": "1-indexed last line to replace (inclusive)"},
+						"new_text":   map[string]string{"type": "string", "description": "Replacement lines without L<num>: prefixes"},
+					},
+					"required": []string{"path", "start_line", "end_line", "new_text"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]interface{}{
 				"name":        "patch_file",
-				"description": "Replace exact old_text with new_text in a workspace file.",
+				"description": "Replace exact old_text with new_text in a workspace file (never include L<num>: prefixes).",
 				"parameters": map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
@@ -213,6 +272,20 @@ Rules:
 	if req.MaxSteps != nil {
 		maxSteps = *req.MaxSteps
 	}
+	cpt := prof.CharsPerToken
+	if cpt <= 0 {
+		cpt = 3.2
+	}
+	attWindow := cfg.EffectiveAttentionWindowTokens()
+	maxPromptChars := int(float64(attWindow-4096) * cpt)
+	if maxPromptChars < 8000 {
+		maxPromptChars = 8000
+	}
+	hdrTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+	if hdrTimeout <= 0 {
+		hdrTimeout = 300 * time.Second
+	}
+	httpClient := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: hdrTimeout}}
 		var progressLog []string
 	basePrompt := req.Prompt
 	// maxSteps <= 0 means unlimited (runs until finished or Stop is clicked)
@@ -222,35 +295,51 @@ Rules:
 			return
 		}
 
-		// Keep system (0) + pinned task + progress checklist (1), plus the last 14 messages (7 turns) so 16K VRAM stays <6k tok with zero amnesia
-		if len(progressLog) > 0 {
-			messages[1]["content"] = basePrompt + "\n\n[Completed Actions — DO NOT repeat these reads/scans, move forward to remaining lines or patch_file]:\n- " + strings.Join(progressLog, "\n- ")
-		}
-		if len(messages) > 16 {
-			tail := append([]map[string]interface{}{}, messages[len(messages)-14:]...)
-			for len(tail) > 0 && tail[0]["role"] == "tool" {
-				tail = tail[1:]
-			}
-			messages = append([]map[string]interface{}{messages[0], messages[1]}, tail...)
+		var wasTrimmed bool
+		messages, wasTrimmed = trimCoderMessages(messages, maxPromptChars)
+		if wasTrimmed && len(progressLog) > 0 {
+			messages[1]["content"] = basePrompt + "\n\n[Earlier Actions (compacted — DO NOT repeat failed/completed steps):\n- " + strings.Join(progressLog, "\n- ") + "]"
 		}
 		emitCoderEvent(w, flusher, "status", map[string]interface{}{
 			"phase": fmt.Sprintf("Step %d · Generating", step),
 			"step":  step,
 		})
 
+		estPromptChars := 0
+		for _, m := range messages {
+			estPromptChars += coderMsgChars(m)
+		}
+		maxToks := attWindow - int(float64(estPromptChars)/cpt) - 512
+		if maxToks < 512 {
+			maxToks = 512
+		} else if maxToks > 4096 {
+			maxToks = 4096
+		}
 		reqBody, _ := json.Marshal(map[string]interface{}{
 			"model":       req.Model,
 			"messages":    messages,
 			"tools":       tools,
+			"max_tokens":  maxToks,
 			"stream":      true,
 			"temperature": 0.25,
 		})
 
 		httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream, bytes.NewReader(reqBody))
 		httpReq.Header.Set("Content-Type", "application/json")
-		resp, err := (&http.Client{}).Do(httpReq)
+		if apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := httpClient.Do(httpReq)
 		if err != nil {
 			emitCoderEvent(w, flusher, "error", map[string]interface{}{"message": err.Error()})
+			return
+		}
+		if resp.StatusCode >= 400 {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			emitCoderEvent(w, flusher, "error", map[string]interface{}{
+				"message": fmt.Sprintf("backend HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody))),
+			})
 			return
 		}
 
@@ -332,17 +421,25 @@ Rules:
 				}
 			}
 			for _, tc := range delta.ToolCalls {
-				for len(toolCalls) <= tc.Index {
+				idx := tc.Index
+				if idx < 0 {
+					idx = 0
+				}
+				for len(toolCalls) <= idx {
 					toolCalls = append(toolCalls, &pendingToolCall{})
 				}
+				if tc.ID != "" && toolCalls[idx].ID != "" && tc.ID != toolCalls[idx].ID {
+					toolCalls = append(toolCalls, &pendingToolCall{})
+					idx = len(toolCalls) - 1
+				}
 if tc.ID != "" {
-toolCalls[tc.Index].ID = tc.ID
+toolCalls[idx].ID = tc.ID
 }
 if tc.Function.Name != "" {
-toolCalls[tc.Index].Name = tc.Function.Name
+toolCalls[idx].Name = tc.Function.Name
 }
 if tc.Function.Arguments != "" {
-toolCalls[tc.Index].Args.WriteString(tc.Function.Arguments)
+toolCalls[idx].Args.WriteString(tc.Function.Arguments)
 }
 }
 }
@@ -350,7 +447,7 @@ resp.Body.Close()
 // Record assistant message
 asstMsg := map[string]interface{}{
 "role":    "assistant",
-"content": fullContent.String(),
+"content": stripThinkBlocks(fullContent.String()),
 }
 if len(toolCalls) > 0 {
 var wireTCs []map[string]interface{}
@@ -386,18 +483,18 @@ emitCoderEvent(w, flusher, "tool_start", map[string]interface{}{
 "args": rawArgs,
 })
 output, diffPreview, ok := s.execCoderTool(ctx, workDir, tc.Name, rawArgs)
-			if ok {
-				entry := fmt.Sprintf("%s(%s) -> %s", tc.Name, strings.TrimSpace(rawArgs), summarizeCoderOutput(output))
-				if len(entry) > 160 {
-					entry = entry[:160] + "..."
-				}
-				progressLog = append(progressLog, entry)
-				if len(progressLog) > 20 {
-					progressLog = progressLog[len(progressLog)-20:]
-				}
+			statusTag := "ok"
+			if !ok {
+				statusTag = "err"
+			}
+			compactArg := strings.Join(strings.Fields(rawArgs), " ")
+			entry := fmt.Sprintf("%s -> %s: %s (%s)", tc.Name, statusTag, truncateRunes(summarizeCoderOutput(output), 80), truncateRunes(compactArg, 60))
+			progressLog = append(progressLog, entry)
+			if len(progressLog) > 20 {
+				progressLog = progressLog[len(progressLog)-20:]
 			}
 
-if tc.Name == "patch_file" && ok {
+if (tc.Name == "patch_file" || tc.Name == "replace_lines") && ok {
 patchedThisTurn = true
 }
 emitCoderEvent(w, flusher, "tool_done", map[string]interface{}{
@@ -417,11 +514,11 @@ if patchedThisTurn {
 readOnlyStreak = 0
 } else {
 readOnlyStreak++
-if readOnlyStreak >= 6 {
+if readOnlyStreak >= 6 && messages[len(messages)-1]["role"] != "user" {
 readOnlyStreak = 0
 messages = append(messages, map[string]interface{}{
 "role":    "user",
-"content": "You have inspected several slices now. Call patch_file to apply your next concrete edit.",
+"content": "You have inspected several slices now. Call replace_lines or patch_file to apply your next concrete edit.",
 })
 }
 }
@@ -437,11 +534,24 @@ func (s *ProxyServer) execCoderTool(ctx context.Context, workDir, name, rawArgs 
 			trimmedArgs = inner
 		}
 	}
-	_ = json.Unmarshal([]byte(trimmedArgs), &args)
+	if err := json.Unmarshal([]byte(RepairJSONString(trimmedArgs)), &args); err != nil {
+		return fmt.Sprintf("Error: invalid JSON tool arguments (%v). Ensure valid JSON with escaped newlines/quotes.", err), "", false
+	}
+	if args == nil {
+		args = map[string]interface{}{}
+	}
 getStr := func(keys ...string) string {
 for _, k := range keys {
 if v, ok := args[k]; ok && v != nil {
 return strings.TrimSpace(fmt.Sprintf("%v", v))
+}
+}
+return ""
+}
+getRawStr := func(keys ...string) string {
+for _, k := range keys {
+if v, ok := args[k]; ok && v != nil {
+return fmt.Sprintf("%v", v)
 }
 }
 return ""
@@ -461,6 +571,21 @@ return parsed
 }
 return def
 }
+hasInt := func(keys ...string) (int, bool) {
+for _, k := range keys {
+if v, ok := args[k]; ok && v != nil {
+switch n := v.(type) {
+case float64:
+return int(n), true
+case string:
+if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+return parsed, true
+}
+}
+}
+}
+return 0, false
+}
 resolveSafe := func(rel string) (string, error) {
 rel = strings.TrimSpace(rel)
 if rel == "" {
@@ -470,8 +595,11 @@ full := rel
 if !filepath.IsAbs(full) {
 full = filepath.Join(workDir, rel)
 }
+cleanWD := filepath.Clean(workDir)
 full = filepath.Clean(full)
-if !strings.HasPrefix(strings.ToLower(full), strings.ToLower(filepath.Clean(workDir))) {
+lowWD := strings.ToLower(cleanWD)
+lowFull := strings.ToLower(full)
+if lowFull != lowWD && !strings.HasPrefix(lowFull, lowWD+string(filepath.Separator)) {
 return "", fmt.Errorf("path escapes workspace: %s", rel)
 }
 return full, nil
@@ -489,38 +617,60 @@ return "Error: " + err.Error(), "", false
 			return "Error: " + err.Error(), "", false
 		}
 		lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
+		re, reErr := regexp.Compile("(?i)" + q)
 		terms := strings.Split(strings.ToLower(q), "|")
 		var hits []string
+		truncated := false
 		for idx, ln := range lines {
-			low := strings.ToLower(ln)
 			matched := q == ""
-			for _, t := range terms {
-				if t = strings.TrimSpace(t); t != "" && strings.Contains(low, t) {
-					matched = true
-					break
+			if !matched {
+				if reErr == nil {
+					matched = re.MatchString(ln)
+				} else {
+					low := strings.ToLower(ln)
+					for _, t := range terms {
+						if t = strings.TrimSpace(t); t != "" && strings.Contains(low, t) {
+							matched = true
+							break
+						}
+					}
 				}
 			}
 			if matched {
-				hits = append(hits, fmt.Sprintf("L%d: %s", idx+1, strings.TrimSpace(ln)))
 				if len(hits) >= 40 {
+					truncated = true
 					break
 				}
+				hits = append(hits, fmt.Sprintf("L%d: %s", idx+1, strings.TrimSpace(ln)))
 			}
 		}
 		if len(hits) == 0 {
 			return fmt.Sprintf("No matches for %q in %s (Total: %d lines).", q, filepath.Base(full), len(lines)), "", true
 		}
-		return fmt.Sprintf("Found %d match(es) in %s (Total: %d lines):\n%s",
-			len(hits), filepath.Base(full), len(lines), strings.Join(hits, "\n")), "", true
+		out := fmt.Sprintf("Found %d match(es) in %s (Total: %d lines):\n%s",
+			len(hits), filepath.Base(full), len(lines), strings.Join(hits, "\n"))
+		if truncated {
+			out += "\n... (truncated at 40 matches; narrow pattern)"
+		}
+		return out, "", true
 case "read_lines":
 p := getStr("path", "file_path", "filePath")
 start := getInt(1, "start_line", "offset", "start")
-end := getInt(start+120, "end_line", "limit", "end")
+end := start + 120
+if v, ok := hasInt("end_line", "end"); ok {
+end = v
 if end < start {
-end = start + end - 1
+if end <= 0 {
+end = start + 120
+} else {
+start, end = end, start
 }
-if end-start > 180 {
-end = start + 180
+}
+} else if lim, ok := hasInt("limit"); ok && lim > 0 {
+end = start + lim - 1
+}
+if end-start > 160 {
+end = start + 160
 }
 full, err := resolveSafe(p)
 if err != nil {
@@ -549,11 +699,16 @@ rem := total - end
 fmt.Fprintf(&sb, "[File stats: %s | Total: %d lines (%d bytes) | Showing L%d–L%d | Remaining: %d lines]",
 filepath.Base(full), total, len(rawBytes), start, end, rem)
 return sb.String(), "", true
-case "patch_file":
+case "replace_lines":
 p := getStr("path", "file_path", "filePath")
-oldText := getStr("old_text", "oldString", "search")
-newText := getStr("new_text", "newString", "replace")
+start := getInt(0, "start_line", "start")
+end := getInt(0, "end_line", "end")
+newText := getRawStr("new_text", "newString", "replace")
 full, err := resolveSafe(p)
+if err != nil {
+return "Error: " + err.Error(), "", false
+}
+info, err := os.Stat(full)
 if err != nil {
 return "Error: " + err.Error(), "", false
 }
@@ -561,17 +716,66 @@ rawBytes, err := os.ReadFile(full)
 if err != nil {
 return "Error: " + err.Error(), "", false
 }
+crlf := bytes.Contains(rawBytes, []byte("\r\n"))
+lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
+if start < 1 || end < start || end > len(lines) {
+return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines).", start, end, p, len(lines)), "", false
+}
+oldNorm := strings.Join(lines[start-1:end], "\n")
+newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
+var repl []string
+if newNorm != "" {
+repl = strings.Split(newNorm, "\n")
+}
+updatedLines := append(append([]string{}, lines[:start-1]...), repl...)
+updatedLines = append(updatedLines, lines[end:]...)
+updated := strings.Join(updatedLines, "\n")
+if crlf {
+updated = strings.ReplaceAll(updated, "\n", "\r\n")
+}
+s.pm.SnapshotFileForEdit(full)
+if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
+return "Error: " + err.Error(), "", false
+}
+return fmt.Sprintf("Replaced lines L%d–L%d in %s.", start, end, p), buildMiniDiff(p, oldNorm, newNorm), true
+case "patch_file":
+p := getStr("path", "file_path", "filePath")
+oldText := getRawStr("old_text", "oldString", "search")
+newText := getRawStr("new_text", "newString", "replace")
+full, err := resolveSafe(p)
+if err != nil {
+return "Error: " + err.Error(), "", false
+}
+info, err := os.Stat(full)
+if err != nil {
+return "Error: " + err.Error(), "", false
+}
+rawBytes, err := os.ReadFile(full)
+if err != nil {
+return "Error: " + err.Error(), "", false
+}
+crlf := bytes.Contains(rawBytes, []byte("\r\n"))
 content := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
 oldNorm := strings.ReplaceAll(oldText, "\r\n", "\n")
 newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
 if oldNorm == "" || !strings.Contains(content, oldNorm) {
+strippedOld := stripCoderLinePrefixes(oldNorm)
+if strippedOld != oldNorm && strippedOld != "" && strings.Contains(content, strippedOld) {
+oldNorm = strippedOld
+newNorm = stripCoderLinePrefixes(newNorm)
+} else {
 return fmt.Sprintf("Error: old_text not found verbatim in %s. Call read_lines around the target lines and copy exact text.", p), "", false
+}
 }
 if strings.Count(content, oldNorm) > 1 {
 return fmt.Sprintf("Error: old_text matched multiple locations in %s. Include 2–3 more surrounding lines to make it unique.", p), "", false
 }
 updated := strings.Replace(content, oldNorm, newNorm, 1)
-if err := os.WriteFile(full, []byte(updated), 0644); err != nil {
+if crlf {
+updated = strings.ReplaceAll(updated, "\n", "\r\n")
+}
+s.pm.SnapshotFileForEdit(full)
+if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
 return "Error: " + err.Error(), "", false
 }
 diff := buildMiniDiff(p, oldNorm, newNorm)
@@ -640,4 +844,61 @@ if a > b {
 return a
 }
 return b
+}
+var coderLinePrefixRe = regexp.MustCompile(`(?m)^L\d+:\s?`)
+func stripCoderLinePrefixes(s string) string {
+return coderLinePrefixRe.ReplaceAllString(s, "")
+}
+func stripThinkBlocks(s string) string {
+for {
+i := strings.Index(s, "<think>")
+if i < 0 {
+return strings.TrimSpace(s)
+}
+j := strings.Index(s[i:], "</think>")
+if j < 0 {
+return strings.TrimSpace(s[:i])
+}
+s = s[:i] + s[i+j+len("</think>"):]
+}
+}
+func truncateRunes(s string, max int) string {
+r := []rune(s)
+if len(r) <= max {
+return s
+}
+return string(r[:max]) + "..."
+}
+func coderMsgChars(m map[string]interface{}) int {
+n := len(extractText(m["content"])) + 48
+if tcs, ok := m["tool_calls"]; ok {
+if b, err := json.Marshal(tcs); err == nil {
+n += len(b)
+}
+}
+return n
+}
+func trimCoderMessages(msgs []map[string]interface{}, maxChars int) ([]map[string]interface{}, bool) {
+total := func() int {
+s := 0
+for _, m := range msgs {
+s += coderMsgChars(m)
+}
+return s
+}
+trimmed := false
+for len(msgs) > 4 && total() > maxChars {
+dropEnd := 3
+if msgs[2]["role"] == "assistant" {
+for dropEnd < len(msgs)-2 && msgs[dropEnd]["role"] == "tool" {
+dropEnd++
+}
+}
+if dropEnd >= len(msgs)-1 {
+break
+}
+msgs = append(msgs[:2], msgs[dropEnd:]...)
+trimmed = true
+}
+return msgs, trimmed
 }

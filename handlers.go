@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -364,7 +365,10 @@ func (s *ProxyServer) buildStatusMap() map[string]interface{} {
 
 	sinkChars := s.pm.lastSinkChars.Load()
 	winChars := s.pm.lastWindowChars.Load()
-	estAttToks := EstimateTokens(strings.Repeat("x", int(sinkChars+winChars)))
+	estAttToks := 0
+	if attChars := sinkChars + winChars; attChars > 0 {
+		estAttToks = int(math.Ceil(float64(attChars) / 3.2))
+	}
 
 	s.xrayMu.RLock()
 	xray := s.lastXRay
@@ -1281,7 +1285,7 @@ func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, flusher http.Fl
 			}
 		}
 	}
-	if _, hasMax := generic["max_tokens"]; !hasMax {
+	if _, hasMax := generic["max_tokens"]; !hasMax && cfg.MaxTokens > 0 {
 		generic["max_tokens"] = cfg.MaxTokens
 	}
 	sanitizeOutboundGeneric(generic)
@@ -1367,20 +1371,35 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flushe
 
 	sinkChars, winChars, hasRecentErr, _ := s.pm.CompactAgentMessagesForWorkspace(wsID, generic, cfg, rem, cfg.SimulacrumOracle.DailyLimit, lessons)
 
-	lastUserPrompt := extractText(parsed.Messages[len(parsed.Messages)-1].Content)
+	lastUserPrompt := ""
+	for i := len(parsed.Messages) - 1; i >= 0; i-- {
+		if strings.EqualFold(parsed.Messages[i].Role, "user") {
+			lastUserPrompt = extractText(parsed.Messages[i].Content)
+			break
+		}
+	}
 	recalledToks := 0
 	if match, ok := s.pm.ScoreBM25Recall(lastUserPrompt, cfg); ok {
 		recalledToks = match.Tokens
-		if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 1 {
-			recallMsg := map[string]interface{}{"role": "system", "content": match.Snippet}
-			updated := append([]interface{}{msgs[0], recallMsg}, msgs[1:]...)
-			generic["messages"] = updated
+		if msgs, ok := generic["messages"].([]interface{}); ok {
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if m, ok := msgs[i].(map[string]interface{}); ok {
+					if role, _ := m["role"].(string); strings.EqualFold(role, "user") {
+						m["content"] = "[Recalled Context]\n" + match.Snippet + "\n\n" + extractText(m["content"])
+						break
+					}
+				}
+			}
 		}
 	}
 
 	attMax := cfg.EffectiveAttentionWindowTokens()
-	sinkToks := EstimateTokensWithProfile(strings.Repeat("x", sinkChars), prof)
-	winToks := EstimateTokensWithProfile(strings.Repeat("x", winChars), prof)
+	cpt := prof.CharsPerToken
+	if cpt <= 0 {
+		cpt = 3.2
+	}
+	sinkToks := int(math.Ceil(float64(sinkChars) / cpt))
+	winToks := int(math.Ceil(float64(winChars) / cpt))
 	promptToks := sinkToks + winToks + recalledToks
 	fillRatio := float64(promptToks) / float64(attMax)
 
@@ -1410,7 +1429,7 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flushe
 		}
 		generic["chat_template_kwargs"] = kwargs
 	}
-	if _, hasMax := generic["max_tokens"]; !hasMax {
+	if _, hasMax := generic["max_tokens"]; !hasMax && cfg.MaxTokens > 0 {
 		generic["max_tokens"] = cfg.MaxTokens
 	}
 
@@ -1445,6 +1464,9 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flushe
 			req2, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, fallbackURL+"/v1/chat/completions", bytes.NewReader(payload))
 			if req2 != nil {
 				req2.Header.Set("Content-Type", "application/json")
+				if apiKey != "" {
+					req2.Header.Set("Authorization", "Bearer "+apiKey)
+				}
 				resp, err = client.Do(req2)
 			}
 		}
@@ -1467,15 +1489,28 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flushe
 			tArgs, _ := fn["arguments"].(string)
 			tcID, _ := tcMap["id"].(string)
 
-			if tName == "paged_scan_file" {
+			allScan := true
+			for _, rawTC := range cr.Choices[0].Message.ToolCalls {
+				m, _ := rawTC.(map[string]interface{})
+				fnM, _ := m["function"].(map[string]interface{})
+				if n, _ := fnM["name"].(string); n != "paged_scan_file" {
+					allScan = false
+					break
+				}
+			}
+			if tName == "paged_scan_file" && allScan {
 				cfgScan := cfg
 				cfgScan.Backend = beURL
-				scanOut := s.pm.RunPagedScanTool(cfgScan, parsed.Model, pinnedSys, tArgs)
 				msgs, _ := generic["messages"].([]interface{})
-				msgs = append(msgs,
-					map[string]interface{}{"role": "assistant", "content": cr.Choices[0].Message.Content, "tool_calls": cr.Choices[0].Message.ToolCalls},
-					map[string]interface{}{"role": "tool", "tool_call_id": tcID, "name": tName, "content": scanOut},
-				)
+				msgs = append(msgs, map[string]interface{}{"role": "assistant", "content": cr.Choices[0].Message.Content, "tool_calls": cr.Choices[0].Message.ToolCalls})
+				for _, rawTC := range cr.Choices[0].Message.ToolCalls {
+					m, _ := rawTC.(map[string]interface{})
+					fnM, _ := m["function"].(map[string]interface{})
+					argS, _ := fnM["arguments"].(string)
+					idS, _ := m["id"].(string)
+					scanOut := s.pm.RunPagedScanTool(cfgScan, parsed.Model, pinnedSys, argS)
+					msgs = append(msgs, map[string]interface{}{"role": "tool", "tool_call_id": idS, "name": "paged_scan_file", "content": scanOut})
+				}
 				generic["messages"] = msgs
 				continue
 			}
@@ -1566,6 +1601,12 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, flusher http.F
 			}
 			break
 		}
+		if resp.StatusCode >= 400 {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			writeSSEAbort(w, flusher, model, fmt.Sprintf("\n[paged-proxy backend HTTP %d: %s]", resp.StatusCode, strings.TrimSpace(string(errBody))))
+			return nudged
+		}
 
 		reader := bufio.NewReader(resp.Body)
 		needNudge := false
@@ -1618,7 +1659,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, flusher http.F
 					for len(streamToolTracker.CompletedWithID) > 0 {
 						tc := streamToolTracker.CompletedWithID[0]
 						streamToolTracker.CompletedWithID = streamToolTracker.CompletedWithID[1:]
-						if tc[0] == "paged_scan_file" {
+						if tc[0] == "paged_scan_file" && !streamToolTracker.SawNonTargetToolInPass("paged_scan_file") {
 							cfgScan := cfg
 							cfgScan.Backend = beURL
 							s.setPhase("Scanning", model, beURL, tps)

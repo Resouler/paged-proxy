@@ -43,12 +43,21 @@ func ApplyThinkingAndRotationPolicy(generic map[string]interface{}, fillRatio fl
 
 	if isComplex && tp.RotatePageOnComplexHighFill {
 		if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 3 {
+			tailStart := len(msgs) - 2
+			for tailStart > 2 {
+				m, _ := msgs[tailStart].(map[string]interface{})
+				role, _ := m["role"].(string)
+				if !strings.EqualFold(role, "tool") {
+					break
+				}
+				tailStart--
+			}
 			var archived strings.Builder
-			kept := make([]interface{}, 0, 4)
+			kept := make([]interface{}, 0, len(msgs))
 			for i, item := range msgs {
 				m, _ := item.(map[string]interface{})
 				role, _ := m["role"].(string)
-				if strings.EqualFold(role, "system") || i == 1 || i >= len(msgs)-2 {
+				if strings.EqualFold(role, "system") || i == 1 || i >= tailStart {
 					kept = append(kept, item)
 				} else {
 					archived.WriteString(extractText(m["content"]))
@@ -58,11 +67,18 @@ func ApplyThinkingAndRotationPolicy(generic map[string]interface{}, fillRatio fl
 			if archived.Len() > 0 {
 				pm.RegisterPage("rotated_16k_page", archived.String(), 0, false, cfg)
 			}
-			handoff := map[string]interface{}{
-				"role":    "system",
-				"content": "[Page Rotated: Prior turns archived to 262k pool; proceed cleanly with fresh VRAM budget.]",
+			const note = "[Page Rotated: Prior turns archived to 262k pool; proceed cleanly with fresh VRAM budget.]"
+			if len(kept) > 1 {
+				if u, ok := kept[1].(map[string]interface{}); ok {
+					if role, _ := u["role"].(string); strings.EqualFold(role, "user") {
+						cur := extractText(u["content"])
+						if !strings.Contains(cur, "[Page Rotated:") {
+							u["content"] = cur + "\n" + note
+						}
+					}
+				}
 			}
-			generic["messages"] = append([]interface{}{kept[0], handoff}, kept[1:]...)
+			generic["messages"] = kept
 		}
 		return tp.NormalThinkingBudget, true, "rule2_high_fill_rotated_page"
 	}
@@ -108,7 +124,7 @@ func ApplyDynamicOutputRunway(generic map[string]interface{}, promptTokens, attW
 			name = fn["name"]
 		}
 		ln := strings.ToLower(name)
-		if strings.Contains(ln, "write") || strings.Contains(ln, "replace") || strings.Contains(ln, "edit") {
+		if strings.Contains(ln, "write") || strings.Contains(ln, "replace") || strings.Contains(ln, "edit") || strings.Contains(ln, "patch") {
 			isFileWrite = true
 		}
 	}
@@ -328,8 +344,8 @@ func normalizeToolHash(toolName, argsJSON string) string {
 }
 
 func (lb *LoopBreaker) RecordAndCheckToolCall(toolName, argsJSON string, maxIdentical int) (bool, string) {
-	if maxIdentical < 3 {
-		maxIdentical = 3
+	if maxIdentical < 2 {
+		maxIdentical = 2
 	}
 	h := normalizeToolHash(toolName, argsJSON)
 
@@ -696,7 +712,18 @@ func RepairJSONString(raw string) string {
 
 var xmlTagPairRegex = regexp.MustCompile(`(?s)<([A-Za-z_][A-Za-z0-9_-]*)>(.*?)</([A-Za-z_][A-Za-z0-9_-]*)>`)
 
-func ParseXMLToolCalls(content string) ([]interface{}, string) {
+var commonHTMLTags = map[string]bool{
+	"html": true, "head": true, "body": true, "div": true, "span": true,
+	"section": true, "article": true, "header": true, "footer": true, "nav": true,
+	"main": true, "table": true, "thead": true, "tbody": true, "tr": true,
+	"td": true, "th": true, "ul": true, "ol": true, "li": true, "p": true,
+	"a": true, "h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
+	"pre": true, "code": true, "form": true, "label": true, "select": true,
+	"option": true, "details": true, "summary": true, "svg": true, "path": true,
+	"script": true, "style": true,
+}
+
+func ParseXMLToolCalls(content string, allowedTools ...string) ([]interface{}, string) {
 	cleaned := content
 	for {
 		s := strings.Index(cleaned, "<think>")
@@ -706,6 +733,13 @@ func ParseXMLToolCalls(content string) ([]interface{}, string) {
 			continue
 		}
 		break
+	}
+	var allowed map[string]bool
+	if len(allowedTools) > 0 {
+		allowed = make(map[string]bool, len(allowedTools))
+		for _, t := range allowedTools {
+			allowed[strings.ToLower(strings.TrimSpace(t))] = true
+		}
 	}
 	var calls []interface{}
 	var consumedRanges [][2]int
@@ -721,7 +755,8 @@ func ParseXMLToolCalls(content string) ([]interface{}, string) {
 			break
 		}
 		tagName := strings.TrimSpace(cleaned[startIdx+1 : startIdx+gt])
-		if tagName == "" || strings.HasPrefix(tagName, "/") || strings.ContainsAny(tagName, " \t\n\r<>") || strings.EqualFold(tagName, "think") {
+		lowTag := strings.ToLower(tagName)
+		if tagName == "" || strings.HasPrefix(tagName, "/") || strings.ContainsAny(tagName, " \t\n\r<>") || lowTag == "think" || commonHTMLTags[lowTag] || (allowed != nil && !allowed[lowTag]) {
 			pos = startIdx + gt + 1
 			continue
 		}
@@ -809,7 +844,7 @@ func FormatToolCallsToXML(toolCalls []interface{}) string {
 	return strings.TrimSpace(sb.String())
 }
 
-func ApplyOutgoingToolBridgeAndRepair(rawResp []byte, bridgeMode string, hasJSONResponseFormat bool) []byte {
+func ApplyOutgoingToolBridgeAndRepair(rawResp []byte, bridgeMode string, hasJSONResponseFormat bool, allowedTools ...string) []byte {
 	var doc map[string]interface{}
 	if json.Unmarshal(rawResp, &doc) != nil {
 		return rawResp
@@ -866,7 +901,7 @@ func ApplyOutgoingToolBridgeAndRepair(rawResp []byte, bridgeMode string, hasJSON
 			}
 		}
 	} else if (bridgeMode == "auto" || bridgeMode == "xml_to_json") && strings.Contains(content, "<") {
-		if calls, rem := ParseXMLToolCalls(content); len(calls) > 0 {
+		if calls, rem := ParseXMLToolCalls(content, allowedTools...); len(calls) > 0 {
 			msg["tool_calls"] = calls
 			msg["content"] = rem
 			ch0["finish_reason"] = "tool_calls"

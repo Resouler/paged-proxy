@@ -62,9 +62,17 @@ func ScanTextForSecrets(fileLabel, text string) []SecretFinding {
 	if isSecretScannerExcludedFile(fileLabel) || strings.TrimSpace(text) == "" {
 		return out
 	}
+	if pm := secretPatterns[0].re.FindStringIndex(text); pm != nil {
+		out = append(out, SecretFinding{
+			File:    fileLabel,
+			Line:    1 + strings.Count(text[:pm[0]], "\n"),
+			Kind:    secretPatterns[0].kind,
+			Preview: maskSecretPreview(text[pm[0]:pm[1]]),
+		})
+	}
 	lines := strings.Split(text, "\n")
 	for idx, line := range lines {
-		for _, pat := range secretPatterns {
+		for _, pat := range secretPatterns[1:] {
 			if m := pat.re.FindString(line); m != "" {
 				out = append(out, SecretFinding{
 					File:    fileLabel,
@@ -118,8 +126,34 @@ func ScanGitDiffForSecrets(diffText string) []SecretFinding {
 	}
 	curFile := "git_diff"
 	curLine := 0
+	var addedLines []string
+	var addedLineNums []int
+	flushAdded := func() {
+		if len(addedLines) == 0 || isSecretScannerExcludedFile(curFile) {
+			addedLines = addedLines[:0]
+			addedLineNums = addedLineNums[:0]
+			return
+		}
+		joined := strings.Join(addedLines, "\n")
+		if pm := secretPatterns[0].re.FindStringIndex(joined); pm != nil {
+			idx := strings.Count(joined[:pm[0]], "\n")
+			ln := 0
+			if idx < len(addedLineNums) {
+				ln = addedLineNums[idx]
+			}
+			findings = append(findings, SecretFinding{
+				File:    curFile,
+				Line:    ln,
+				Kind:    secretPatterns[0].kind,
+				Preview: maskSecretPreview(joined[pm[0]:pm[1]]),
+			})
+		}
+		addedLines = addedLines[:0]
+		addedLineNums = addedLineNums[:0]
+	}
 	for _, line := range strings.Split(diffText, "\n") {
 		if strings.HasPrefix(line, "diff --git ") {
+			flushAdded()
 			fields := strings.Fields(line)
 			if len(fields) >= 4 {
 				curFile = strings.TrimPrefix(fields[3], "b/")
@@ -128,6 +162,7 @@ func ScanGitDiffForSecrets(diffText string) []SecretFinding {
 			continue
 		}
 		if strings.HasPrefix(line, "+++ ") {
+			flushAdded()
 			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
 			if p != "/dev/null" {
 				curFile = strings.TrimPrefix(p, "b/")
@@ -144,7 +179,9 @@ func ScanGitDiffForSecrets(diffText string) []SecretFinding {
 		if strings.HasPrefix(line, "+") {
 			if !isSecretScannerExcludedFile(curFile) {
 				added := line[1:]
-				for _, pat := range secretPatterns {
+				addedLines = append(addedLines, added)
+				addedLineNums = append(addedLineNums, curLine)
+				for _, pat := range secretPatterns[1:] {
 					if m := pat.re.FindString(added); m != "" {
 						findings = append(findings, SecretFinding{
 							File:    curFile,
@@ -160,6 +197,7 @@ func ScanGitDiffForSecrets(diffText string) []SecretFinding {
 			curLine++
 		}
 	}
+	flushAdded()
 	return findings
 }
 
@@ -415,6 +453,19 @@ func (vm *VaultManager) HandleVaultUnlock(w http.ResponseWriter, r *http.Request
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
+	clientKey := clientKeyForRateLimit(r)
+	if vm.auth != nil {
+		if locked, retrySec := vm.auth.isRateLimited(clientKey); locked {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"unlocked":        false,
+				"error":           "rate_limited",
+				"retry_after_sec": retrySec,
+			})
+			return
+		}
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -424,10 +475,19 @@ func (vm *VaultManager) HandleVaultUnlock(w http.ResponseWriter, r *http.Request
 	}
 	until, ttl, err := vm.Unlock(req.Code)
 	if err != nil {
+		status := http.StatusForbidden
+		if vm.auth != nil {
+			if locked, _ := vm.auth.checkAndRecordAttempt(clientKey, false); locked {
+				status = http.StatusTooManyRequests
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
+		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"unlocked": false, "error": err.Error()})
 		return
+	}
+	if vm.auth != nil {
+		_, _ = vm.auth.checkAndRecordAttempt(clientKey, true)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -617,6 +677,9 @@ func (vm *VaultManager) ImportGitRepo(repoURL string, useFork bool) (map[string]
 }
 
 func (vm *VaultManager) DiffGitRepo(repoName string) (map[string]interface{}, error) {
+	if strings.TrimSpace(repoName) == "" {
+		return nil, errors.New("repo is required")
+	}
 	cfg := vm.cfgStore.Get()
 	dest, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, repoName)
 	if err != nil {
@@ -636,6 +699,9 @@ func (vm *VaultManager) DiffGitRepo(repoName string) (map[string]interface{}, er
 }
 
 func (vm *VaultManager) CommitAndPushGitRepo(repoName, commitMsg string, pushRemote bool) (map[string]interface{}, error) {
+	if strings.TrimSpace(repoName) == "" {
+		return nil, errors.New("repo is required")
+	}
 	cfg := vm.cfgStore.Get()
 	dest, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, repoName)
 	if err != nil {
@@ -685,6 +751,9 @@ func (vm *VaultManager) CommitAndPushGitRepo(repoName, commitMsg string, pushRem
 func (vm *VaultManager) ResetGitRepo(repoName string, confirm bool) error {
 	if !confirm {
 		return errors.New("explicit confirmation required: confirm=true")
+	}
+	if strings.TrimSpace(repoName) == "" {
+		return errors.New("repo is required")
 	}
 	cfg := vm.cfgStore.Get()
 	dest, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, repoName)

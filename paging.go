@@ -294,6 +294,9 @@ func selectRelevantPages(pages []string, question string, maxHitPages int) []int
 		}
 		return all
 	}
+	if maxHitPages <= 1 {
+		return []int{0}
+	}
 	chosen := make([]int, 0, maxHitPages)
 	for i := 0; i < maxHitPages; i++ {
 		idx := (i * (len(pages) - 1)) / (maxHitPages - 1)
@@ -1602,28 +1605,36 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 	}
 	anchor := pm.BuildContinuityAnchor(wsID)
 
-	var sinkBuilder strings.Builder
-	if staticSys != "" {
-		sinkBuilder.WriteString(staticSys)
-	}
+	var suffixBuilder strings.Builder
 	if anchor != "" {
-		sinkBuilder.WriteString("\n")
-		sinkBuilder.WriteString(anchor)
+		suffixBuilder.WriteString("\n")
+		suffixBuilder.WriteString(anchor)
 	}
 	if cfg.SimulacrumOracle.Enabled {
-		sinkBuilder.WriteString(fmt.Sprintf("\n[ORACLE BUDGET: %d/%d left]", oracleRemaining, oracleLimit))
+		suffixBuilder.WriteString(fmt.Sprintf("\n[ORACLE BUDGET: %d/%d left]", oracleRemaining, oracleLimit))
 	}
 	if lessonsText != "" {
-		sinkBuilder.WriteString("\n[LESSONS]\n")
-		sinkBuilder.WriteString(lessonsText)
+		suffixBuilder.WriteString("\n[LESSONS]\n")
+		suffixBuilder.WriteString(lessonsText)
 	}
 	if ledger != "" {
-		sinkBuilder.WriteString("\n\n")
-		sinkBuilder.WriteString(ledger)
+		suffixBuilder.WriteString("\n\n")
+		suffixBuilder.WriteString(ledger)
 	}
-	sinkStr := sinkBuilder.String()
-	if len(sinkStr) > cfg.MaxPinnedChars {
-		sinkStr = sinkStr[:cfg.MaxPinnedChars]
+	suffixStr := suffixBuilder.String()
+	sinkStr := staticSys + suffixStr
+	if maxSys := cfg.MaxPinnedChars - len(suffixStr); maxSys > 0 && len(staticSys) > maxSys {
+		cut := maxSys
+		for cut > 0 && !utf8.RuneStart(staticSys[cut]) {
+			cut--
+		}
+		sinkStr = staticSys[:cut] + suffixStr
+	} else if len(sinkStr) > cfg.MaxPinnedChars {
+		cut := cfg.MaxPinnedChars
+		for cut > 0 && !utf8.RuneStart(sinkStr[cut]) {
+			cut--
+		}
+		sinkStr = sinkStr[:cut]
 	}
 	if cfg.V3Part2.PinnedPage0 && sinkStr != "" {
 		pm.EnsureWorkspacePage0(wsID, sinkStr, cfg)
@@ -1696,6 +1707,11 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 			if m, ok := item.(map[string]interface{}); ok {
 				if r, _ := m["role"].(string); !strings.EqualFold(r, "system") {
 					sum += len(extractText(m["content"])) + 48
+					if tcs, ok := m["tool_calls"]; ok {
+						if b, err := json.Marshal(tcs); err == nil {
+							sum += len(b)
+						}
+					}
 				}
 			}
 		}
@@ -1723,13 +1739,33 @@ func (pm *PageManager) CompactAgentMessagesForWorkspace(wsID string, generic map
 		if dropIdx < 0 {
 			break
 		}
+		dropEnd := dropIdx + 1
 		if dm, ok := rawMsgs[dropIdx].(map[string]interface{}); ok {
-			evictedBuf.WriteString(extractText(dm["content"]))
-			evictedBuf.WriteString("\n")
+			if r, _ := dm["role"].(string); strings.EqualFold(r, "assistant") {
+				for dropEnd < len(rawMsgs)-2 {
+					nm, ok := rawMsgs[dropEnd].(map[string]interface{})
+					if !ok {
+						break
+					}
+					if nr, _ := nm["role"].(string); !strings.EqualFold(nr, "tool") {
+						break
+					}
+					dropEnd++
+				}
+			}
 		}
-		rawMsgs = append(rawMsgs[:dropIdx], rawMsgs[dropIdx+1:]...)
-		if firstUserIdx > dropIdx {
-			firstUserIdx--
+		if dropEnd > len(rawMsgs)-2 {
+			break
+		}
+		for k := dropIdx; k < dropEnd; k++ {
+			if dm, ok := rawMsgs[k].(map[string]interface{}); ok {
+				evictedBuf.WriteString(extractText(dm["content"]))
+				evictedBuf.WriteString("\n")
+			}
+		}
+		rawMsgs = append(rawMsgs[:dropIdx], rawMsgs[dropEnd:]...)
+		if firstUserIdx >= dropEnd {
+			firstUserIdx -= (dropEnd - dropIdx)
 		}
 	}
 	if evictedBuf.Len() > 0 {

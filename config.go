@@ -430,7 +430,7 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 		cfg.PageMaxTokens = def.PageMaxTokens
 	}
 	if cfg.MaxTokens == 0 {
-		cfg.MaxTokens = cfg.MaxTokens
+		cfg.MaxTokens = def.MaxTokens
 	}
 	if cfg.TimeoutSeconds <= 0 {
 		cfg.TimeoutSeconds = def.TimeoutSeconds
@@ -483,6 +483,9 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 	}
 	if cfg.AgentMode.NudgeRepeatThreshold <= 1 {
 		cfg.AgentMode.NudgeRepeatThreshold = def.AgentMode.NudgeRepeatThreshold
+	}
+	if cfg.AgentMode.CoderMaxSteps < 0 {
+		cfg.AgentMode.CoderMaxSteps = 0
 	}
 	if cfg.V3Part2.HotRAMPages <= 0 {
 		cfg.V3Part2.HotRAMPages = def.V3Part2.HotRAMPages
@@ -638,7 +641,23 @@ func (cs *ConfigStore) Save(newCfg ProxyConfig) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(cs.path, raw, 0644); err != nil {
+	dir := filepath.Dir(cs.path)
+	tmp, err := os.CreateTemp(dir, ".paged_proxy_*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, cs.path); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	cs.mu.Lock()

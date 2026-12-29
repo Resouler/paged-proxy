@@ -80,7 +80,7 @@
   <!-- Mobile PWA Thumb-Friendly Quick-Control Bar -->
   <div class="quickbar">
     <button class="good" onclick="wakeGPU()">Wake GPU</button>
-    <button class="danger" id="sleepBtn" onclick="sleepGPU()">Sleep GPU</button>
+    <button class="danger" id="sleepBtn" onclick="sleeping ? wakeGPU() : sleepGPU()">Sleep GPU</button>
     <button class="danger" onclick="abortGeneration()">Abort Active Generation</button>
     <button class="primary" onclick="jumpAskTurtle()">Ask Turtle 🐢</button>
     <span id="toast" style="font-size:12px;color:var(--warn);align-self:center;flex:1 1 180px;"></span>
@@ -374,6 +374,15 @@
   let coderCurTextEl = null;
   let coderStepStart = 0;
 
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function clearCoderFeed() {
     $('coderFeed').innerHTML = '';
     coderCurThinkEl = null;
@@ -442,7 +451,7 @@
       }
     } catch (e) {
       if (e.name !== 'AbortError') {
-        appendCoderCard(`<div style="color:var(--danger);font-size:12px;">Error: ${e.message}</div>`);
+        appendCoderCard(`<div style="color:var(--bad);font-size:12px;">Error: ${escapeHtml(e.message)}</div>`);
       }
     } finally {
       $('coderRunBtn').disabled = false;
@@ -487,21 +496,28 @@
       const icon = icons[ev.tool] || '🔧';
       const card = appendCoderCard(`
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-          <span><strong>${icon} ${ev.tool}</strong> <code style="color:var(--muted);">${(ev.args || '').slice(0, 120)}</code></span>
+          <span><strong>${icon} ${escapeHtml(ev.tool)}</strong> <code style="color:var(--muted);">${escapeHtml((ev.args || '').slice(0, 120))}</code></span>
           <span class="coder-tool-badge" style="color:var(--warn);">running...</span>
         </div>
         <div class="coder-tool-out" style="font-size:11px;color:var(--muted);margin-top:4px;"></div>
       `);
+      card.dataset.toolCallId = ev.tool_call_id || '';
       card.classList.add('coder-tool-running');
     } else if (ev.type === 'tool_done') {
       const running = document.querySelectorAll('.coder-tool-running');
-      const card = running.length ? running[running.length - 1] : null;
+      let card = null;
+      if (ev.tool_call_id) {
+        for (const el of running) {
+          if (el.dataset.toolCallId === ev.tool_call_id) { card = el; break; }
+        }
+      }
+      if (!card && running.length) card = running[0];
       if (card) {
         card.classList.remove('coder-tool-running');
         const badge = card.querySelector('.coder-tool-badge');
         if (badge) {
           badge.textContent = ev.ok ? '✓ done' : '✗ failed';
-          badge.style.color = ev.ok ? 'var(--good)' : 'var(--danger)';
+          badge.style.color = ev.ok ? 'var(--good)' : 'var(--bad)';
         }
         const outEl = card.querySelector('.coder-tool-out');
         if (outEl) outEl.textContent = ev.summary || '';
@@ -521,9 +537,9 @@
     } else if (ev.type === 'error') {
       if (pill) {
         pill.textContent = '✗ Error';
-        pill.style.color = 'var(--danger)';
+        pill.style.color = 'var(--bad)';
       }
-      appendCoderCard(`<div style="color:var(--danger);font-size:12px;">${ev.message}</div>`);
+      appendCoderCard(`<div style="color:var(--bad);font-size:12px;">${escapeHtml(ev.message)}</div>`);
     }
   }
   </script>
@@ -828,9 +844,11 @@ async function loadRepos() {
   if (!r.ok) return;
   const d = await r.json();
   const repos = d.repos || [];
-  $('repoSelect').innerHTML = repos.length
-    ? repos.map(n => `<option value="${n}">${n}</option>`).join('')
+  const opts = repos.length
+    ? repos.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('')
     : '<option value="">(no imported repos)</option>';
+  $('repoSelect').innerHTML = opts;
+  if ($('coderRepoSelect')) $('coderRepoSelect').innerHTML = opts;
 }
 
 async function importRepo() {
