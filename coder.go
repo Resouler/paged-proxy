@@ -339,6 +339,7 @@ Workspace: %s.%s
 
 Protocol Rules:
 - Call ONLY ONE tool per response. Never emit multiple <tool_call> blocks in a single turn.
+- CRITICAL: Keep <think> under 200 words. NEVER draft full HTML/code blocks inside <think>—close </think> immediately and put the code directly inside the replace_lines tool call.
 
 Behavioral Rules:
 %s`, workDir, fileListHint, envRule, workerToolList, workerStyle)
@@ -562,6 +563,7 @@ Behavioral Rules:
 		attemptAbortReason := ""
 		lastSummary := ""
 		readOnlyStreak := 0
+		editedThisAttempt := false
 
 		for step := 1; step <= perAttemptSteps; step++ {
 			if ctx.Err() != nil {
@@ -792,6 +794,13 @@ Behavioral Rules:
 			}
 			messages = append(messages, asstMsg)
 			if len(toolCalls) == 0 {
+				if job.RequireEdit && !editedThisAttempt && step < perAttemptSteps-1 {
+					messages = append(messages, map[string]interface{}{
+						"role":    "user",
+						"content": "You emitted no tool call. Immediately call replace_lines or patch_file on " + job.TargetFile + " now.",
+					})
+					continue
+				}
 				break
 			}
 			patchedThisTurn := false
@@ -805,6 +814,7 @@ Behavioral Rules:
 				output, diffPreview, ok := s.execCoderTool(ctx, workDir, tc.Name, rawArgs)
 				if (tc.Name == "patch_file" || tc.Name == "replace_lines") && ok {
 					patchedThisTurn = true
+					editedThisAttempt = true
 					lastSummary = summarizeCoderOutput(output)
 				}
 				emit("tool_done", map[string]interface{}{
@@ -824,7 +834,12 @@ Behavioral Rules:
 				readOnlyStreak = 0
 			} else {
 				readOnlyStreak++
-				if readOnlyStreak >= 4 && messages[len(messages)-1]["role"] != "user" {
+				if job.RequireEdit && !editedThisAttempt && step >= 4 && messages[len(messages)-1]["role"] != "user" {
+					messages = append(messages, map[string]interface{}{
+						"role":    "user",
+						"content": "STOP reading files. You already have the lines—call replace_lines or patch_file NOW.",
+					})
+				} else if readOnlyStreak >= 4 && messages[len(messages)-1]["role"] != "user" {
 					readOnlyStreak = 0
 					messages = append(messages, map[string]interface{}{
 						"role":    "user",
