@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"os"
@@ -19,12 +23,28 @@ import (
 	"time"
 )
 
+type JobTask struct {
+	ID           string   `json:"id"`
+	Title        string   `json:"title"`
+	TargetFile   string   `json:"target_file"`
+	LineHint     string   `json:"line_hint,omitempty"`
+	Instructions string   `json:"instructions"`
+	MustContain  []string `json:"must_contain,omitempty"`
+	RequireEdit  bool     `json:"require_edit"`
+	Attempts     int      `json:"attempts"`
+	MaxAttempts  int      `json:"max_attempts"`
+	Status       string   `json:"status"`
+	LastError    string   `json:"last_error,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+}
+
 type coderLastRun struct {
 	Repo      string                   `json:"repo"`
 	Model     string                   `json:"model"`
 	Prompt    string                   `json:"prompt"`
 	Status    string                   `json:"status"`
 	StartedAt string                   `json:"started_at"`
+	Jobs      []JobTask                `json:"jobs,omitempty"`
 	Events    []map[string]interface{} `json:"events"`
 }
 
@@ -65,6 +85,30 @@ func recordCoderEvent(runID uint64, eventType string, payload map[string]interfa
 		}
 	case "error":
 		activeCoder.lastRun.Status = "error"
+	case "job_plan":
+		if raw, err := json.Marshal(payload["jobs"]); err == nil {
+			var planned []JobTask
+			if json.Unmarshal(raw, &planned) == nil {
+				activeCoder.lastRun.Jobs = planned
+			}
+		}
+	case "job_update":
+		if raw, err := json.Marshal(payload["job"]); err == nil {
+			var upd JobTask
+			if json.Unmarshal(raw, &upd) == nil {
+				found := false
+				for i := range activeCoder.lastRun.Jobs {
+					if activeCoder.lastRun.Jobs[i].ID == upd.ID {
+						activeCoder.lastRun.Jobs[i] = upd
+						found = true
+						break
+					}
+				}
+				if !found && upd.ID != "" {
+					activeCoder.lastRun.Jobs = append(activeCoder.lastRun.Jobs, upd)
+				}
+			}
+		}
 	}
 	if (eventType == "think" || eventType == "text") && len(activeCoder.lastRun.Events) > 0 {
 		last := activeCoder.lastRun.Events[len(activeCoder.lastRun.Events)-1]
@@ -105,6 +149,7 @@ func (s *ProxyServer) handleCoderLastRun(w http.ResponseWriter, r *http.Request)
 		"prompt":     activeCoder.lastRun.Prompt,
 		"status":     activeCoder.lastRun.Status,
 		"started_at": activeCoder.lastRun.StartedAt,
+		"jobs":       append([]JobTask(nil), activeCoder.lastRun.Jobs...),
 		"events":     events,
 	}
 	activeCoder.mu.Unlock()
@@ -366,22 +411,12 @@ Rules:
 		},
 	}
 
-	messages := []map[string]interface{}{
-		{"role": "system", "content": sysPrompt},
-		{"role": "user", "content": req.Prompt},
-	}
-
 	emit("status", map[string]interface{}{
-		"phase":   "Starting 8GB Coder",
+		"phase":   "Planning job queue",
 		"step":    0,
 		"workdir": workDir,
 	})
 
-	readOnlyStreak := 0
-	maxSteps := cfg.AgentMode.CoderMaxSteps
-	if req.MaxSteps != nil {
-		maxSteps = *req.MaxSteps
-	}
 	cpt := prof.CharsPerToken
 	if cpt <= 0 {
 		cpt = 3.2
@@ -396,274 +431,562 @@ Rules:
 		hdrTimeout = 300 * time.Second
 	}
 	httpClient := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: hdrTimeout}}
-		var progressLog []string
-	basePrompt := req.Prompt
-	// maxSteps <= 0 means unlimited (runs until finished or Stop is clicked)
-	for step := 1; maxSteps <= 0 || step <= maxSteps; step++ {
+
+	jobs := planCoderJobs(ctx, httpClient, upstream, apiKey, req.Model, req.Prompt, fileListHint)
+	emit("job_plan", map[string]interface{}{"jobs": jobs})
+
+	perAttemptSteps := 10
+	if req.MaxSteps != nil && *req.MaxSteps > 0 && *req.MaxSteps < perAttemptSteps {
+		perAttemptSteps = *req.MaxSteps
+	}
+
+	pending := make([]int, len(jobs))
+	for i := range jobs {
+		pending[i] = i
+	}
+	var completedLedger []string
+	globalStep := 0
+
+	for len(pending) > 0 {
 		if ctx.Err() != nil {
 			emit("done", map[string]interface{}{"reason": "stopped"})
 			return
 		}
 
-		var wasTrimmed bool
-		messages, wasTrimmed = trimCoderMessages(messages, maxPromptChars)
-		if wasTrimmed && len(progressLog) > 0 {
-			messages[1]["content"] = basePrompt + "\n\n[Earlier Actions (compacted — DO NOT repeat failed/completed steps):\n- " + strings.Join(progressLog, "\n- ") + "]"
+		jobIdx := pending[0]
+		pending = pending[1:]
+		job := &jobs[jobIdx]
+		job.Attempts++
+		if job.Attempts > 1 {
+			job.Status = "retrying"
+		} else {
+			job.Status = "running"
 		}
-		emit("status", map[string]interface{}{
-			"phase": fmt.Sprintf("Step %d · Generating", step),
-			"step":  step,
-		})
+		emit("job_update", map[string]interface{}{"job": cloneJobTask(*job)})
 
-		estPromptChars := 0
-		for _, m := range messages {
-			estPromptChars += coderMsgChars(m)
-		}
-		maxToks := attWindow - int(float64(estPromptChars)/cpt) - 512
-		if maxToks < 512 {
-			maxToks = 512
-		} else if maxToks > 4096 {
-			maxToks = 4096
-		}
-		reqBody, _ := json.Marshal(map[string]interface{}{
-			"model":       req.Model,
-			"messages":    messages,
-			"tools":       tools,
-			"max_tokens":  maxToks,
-			"stream":      true,
-			"temperature": 0.25,
-		})
-
-		httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream, bytes.NewReader(reqBody))
-		httpReq.Header.Set("Content-Type", "application/json")
-		if apiKey != "" {
-			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-		resp, err := httpClient.Do(httpReq)
-		if err != nil {
-			emit("error", map[string]interface{}{"message": err.Error()})
-			return
-		}
-		if resp.StatusCode >= 400 {
-			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			resp.Body.Close()
-			emit("error", map[string]interface{}{
-				"message": fmt.Sprintf("backend HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody))),
-			})
-			return
+		beforeHash := ""
+		if job.TargetFile != "" {
+			beforeHash = fileSHA256(filepath.Join(workDir, job.TargetFile))
 		}
 
-		type pendingToolCall struct {
-			ID   string
-			Name string
-			Args strings.Builder
-		}
-		var toolCalls []*pendingToolCall
-		var fullContent strings.Builder
-		inThink := false
-		stepStart := time.Now()
-		tokCount := 0
-		xmlLoopReason := ""
-
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 256*1024), 4*1024*1024)
-	scanLoop:
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
+		var taskPrompt strings.Builder
+		fmt.Fprintf(&taskPrompt, "Task [%s]: %s\n", job.ID, job.Title)
+		if job.TargetFile != "" {
+			fmt.Fprintf(&taskPrompt, "Target file: %s", job.TargetFile)
+			if job.LineHint != "" {
+				fmt.Fprintf(&taskPrompt, " (lines: %s)", job.LineHint)
 			}
-			data := strings.TrimPrefix(line, "data: ")
-			if data == "[DONE]" {
+			taskPrompt.WriteString("\n")
+		}
+		fmt.Fprintf(&taskPrompt, "Instructions: %s\n", job.Instructions)
+		if len(job.MustContain) > 0 {
+			fmt.Fprintf(&taskPrompt, "Required substrings after edit: %s\n", strings.Join(job.MustContain, ", "))
+		}
+		if len(completedLedger) > 0 {
+			fmt.Fprintf(&taskPrompt, "\nCompleted tasks:\n- %s\n", strings.Join(completedLedger, "\n- "))
+		}
+		if job.LastError != "" {
+			fmt.Fprintf(&taskPrompt, "\nPrevious attempt FAILED verification: %s\nFix this specifically.\n", job.LastError)
+		}
+
+		messages := []map[string]interface{}{
+			{"role": "system", "content": sysPrompt},
+			{"role": "user", "content": taskPrompt.String()},
+		}
+
+		emit("status", map[string]interface{}{
+			"phase": fmt.Sprintf("Job %d/%d (%s) · Attempt %d/%d", jobIdx+1, len(jobs), job.Title, job.Attempts, job.MaxAttempts),
+			"step":  globalStep,
+		})
+
+		attemptAbortReason := ""
+		lastSummary := ""
+		readOnlyStreak := 0
+
+		for step := 1; step <= perAttemptSteps; step++ {
+			if ctx.Err() != nil {
+				emit("done", map[string]interface{}{"reason": "stopped"})
+				return
+			}
+			globalStep++
+			messages, _ = trimCoderMessages(messages, maxPromptChars)
+
+			estPromptChars := 0
+			for _, m := range messages {
+				estPromptChars += coderMsgChars(m)
+			}
+			maxToks := attWindow - int(float64(estPromptChars)/cpt) - 512
+			if maxToks < 512 {
+				maxToks = 512
+			} else if maxToks > 4096 {
+				maxToks = 4096
+			}
+			reqBody, _ := json.Marshal(map[string]interface{}{
+				"model":              req.Model,
+				"messages":           messages,
+				"tools":              tools,
+				"max_tokens":         maxToks,
+				"stream":             true,
+				"temperature":        0.25,
+				"presence_penalty":   0.4,
+				"repetition_penalty": 1.12,
+			})
+
+			httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream, bytes.NewReader(reqBody))
+			httpReq.Header.Set("Content-Type", "application/json")
+			if apiKey != "" {
+				httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+			}
+			resp, err := httpClient.Do(httpReq)
+			if err != nil {
+				attemptAbortReason = err.Error()
 				break
 			}
-			var chunk struct {
-				Choices []struct {
-					Delta struct {
-						Content   string `json:"content"`
-						Reasoning string `json:"reasoning_content"`
-						ToolCalls []struct {
-							Index    int    `json:"index"`
-							ID       string `json:"id"`
-							Function struct {
-								Name      string `json:"name"`
-								Arguments string `json:"arguments"`
-							} `json:"function"`
-						} `json:"tool_calls"`
-					} `json:"delta"`
-				} `json:"choices"`
-			}
-			if json.Unmarshal([]byte(data), &chunk) != nil || len(chunk.Choices) == 0 {
-				continue
-			}
-			delta := chunk.Choices[0].Delta
-			if delta.Reasoning != "" {
-				tokCount++
-				emit("think", map[string]interface{}{
-					"delta": delta.Reasoning,
-					"step":  step,
-					"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
-				})
-			}
-			if delta.Content != "" {
-				tokCount++
-				fullContent.WriteString(delta.Content)
-				txt := delta.Content
-				if strings.Contains(txt, "<think>") {
-					inThink = true
-					txt = strings.ReplaceAll(txt, "<think>", "")
-				}
-				if strings.Contains(txt, "</think>") {
-					parts := strings.SplitN(txt, "</think>", 2)
-					if parts[0] != "" {
-						emit("think", map[string]interface{}{"delta": parts[0], "step": step})
-					}
-					inThink = false
-					if parts[1] != "" {
-						emit("text", map[string]interface{}{"delta": parts[1], "step": step})
-					}
-				} else if inThink {
-					emit("think", map[string]interface{}{
-						"delta": txt,
-						"step":  step,
-						"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
-					})
-				} else {
-					emit("text", map[string]interface{}{"delta": txt, "step": step})
-				}
-			}
-			for _, tc := range delta.ToolCalls {
-				idx := tc.Index
-				if idx < 0 {
-					idx = 0
-				}
-				for len(toolCalls) <= idx {
-					toolCalls = append(toolCalls, &pendingToolCall{})
-				}
-				if tc.ID != "" && toolCalls[idx].ID != "" && tc.ID != toolCalls[idx].ID {
-					toolCalls = append(toolCalls, &pendingToolCall{})
-					idx = len(toolCalls) - 1
-				}
-if tc.ID != "" {
-toolCalls[idx].ID = tc.ID
-}
-if tc.Function.Name != "" {
-toolCalls[idx].Name = tc.Function.Name
-}
-if tc.Function.Arguments != "" {
-toolCalls[idx].Args.WriteString(tc.Function.Arguments)
-argsStr := toolCalls[idx].Args.String()
-if toolCalls[idx].Args.Len() > 12288 {
-xmlLoopReason = "tool arguments exceeded 12288 bytes"
-break scanLoop
-}
-if strings.Count(argsStr, "<function=") >= 2 {
-xmlLoopReason = "repeated <function=> blocks"
-break scanLoop
-}
-if strings.Count(argsStr, "<tool_call>") >= 2 {
-xmlLoopReason = "repeated <tool_call> blocks"
-break scanLoop
-}
-}
-}
-}
-resp.Body.Close()
-if xmlLoopReason != "" {
-emit("error", map[string]interface{}{
-"message": fmt.Sprintf("Aborted degenerate tool-call loop (%s). Please retry with a narrower instruction.", xmlLoopReason),
-})
-return
-}
-// Record assistant message
-asstMsg := map[string]interface{}{
-"role":    "assistant",
-"content": stripThinkBlocks(fullContent.String()),
-}
-if len(toolCalls) > 0 {
-var wireTCs []map[string]interface{}
-for i, tc := range toolCalls {
-if tc.ID == "" {
-tc.ID = fmt.Sprintf("call_%d_%d", step, i)
-}
-histArgs := tc.Args.String()
-if !json.Valid([]byte(histArgs)) {
-if cut := strings.Index(histArgs, "</parameter>"); cut >= 0 {
-histArgs = histArgs[:cut]
-}
-if len(histArgs) > 512 {
-histArgs = strings.ToValidUTF8(histArgs[:512], "")
-}
-}
-wireTCs = append(wireTCs, map[string]interface{}{
-"id":   tc.ID,
-"type": "function",
-"function": map[string]interface{}{
-"name":      tc.Name,
-"arguments": histArgs,
-},
-})
-}
-asstMsg["tool_calls"] = wireTCs
-}
-messages = append(messages, asstMsg)
-if len(toolCalls) == 0 {
-emit("done", map[string]interface{}{
-"reason": "completed",
-"steps":  step,
-})
-return
-}
-patchedThisTurn := false
-for _, tc := range toolCalls {
-rawArgs := tc.Args.String()
-emit("tool_start", map[string]interface{}{
-"step": step,
-"tool": tc.Name,
-"args": rawArgs,
-})
-output, diffPreview, ok := s.execCoderTool(ctx, workDir, tc.Name, rawArgs)
-			statusTag := "ok"
-			if !ok {
-				statusTag = "err"
-			}
-			compactArg := strings.Join(strings.Fields(rawArgs), " ")
-			entry := fmt.Sprintf("%s -> %s: %s (%s)", tc.Name, statusTag, truncateRunes(summarizeCoderOutput(output), 80), truncateRunes(compactArg, 60))
-			progressLog = append(progressLog, entry)
-			if len(progressLog) > 20 {
-				progressLog = progressLog[len(progressLog)-20:]
+			if resp.StatusCode >= 400 {
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+				resp.Body.Close()
+				attemptAbortReason = fmt.Sprintf("backend HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+				break
 			}
 
-if (tc.Name == "patch_file" || tc.Name == "replace_lines") && ok {
-patchedThisTurn = true
+			type pendingToolCall struct {
+				ID   string
+				Name string
+				Args strings.Builder
+			}
+			var toolCalls []*pendingToolCall
+			var fullContent strings.Builder
+			var thinkBuf strings.Builder
+			inThink := false
+			stepStart := time.Now()
+			tokCount := 0
+			xmlLoopReason := ""
+			thinkBreakReason := ""
+
+			scanner := bufio.NewScanner(resp.Body)
+			scanner.Buffer(make([]byte, 256*1024), 4*1024*1024)
+		scanLoop:
+			for scanner.Scan() {
+				line := scanner.Text()
+				if !strings.HasPrefix(line, "data: ") {
+					continue
+				}
+				data := strings.TrimPrefix(line, "data: ")
+				if data == "[DONE]" {
+					break
+				}
+				var chunk struct {
+					Choices []struct {
+						Delta struct {
+							Content   string `json:"content"`
+							Reasoning string `json:"reasoning_content"`
+							ToolCalls []struct {
+								Index    int    `json:"index"`
+								ID       string `json:"id"`
+								Function struct {
+									Name      string `json:"name"`
+									Arguments string `json:"arguments"`
+								} `json:"function"`
+							} `json:"tool_calls"`
+						} `json:"delta"`
+					} `json:"choices"`
+				}
+				if json.Unmarshal([]byte(data), &chunk) != nil || len(chunk.Choices) == 0 {
+					continue
+				}
+				delta := chunk.Choices[0].Delta
+				if delta.Reasoning != "" {
+					tokCount++
+					thinkBuf.WriteString(delta.Reasoning)
+					emit("think", map[string]interface{}{
+						"delta": delta.Reasoning,
+						"step":  globalStep,
+						"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
+					})
+					if thinkBuf.Len() > 2800 {
+						thinkBreakReason = "thinking exceeded 2800 chars without closing </think>"
+						break scanLoop
+					}
+					if hasRepeatedSubstring(thinkBuf.String(), 45, 3) {
+						thinkBreakReason = "thinking repeated a 45-char loop 3+ times"
+						break scanLoop
+					}
+				}
+				if delta.Content != "" {
+					tokCount++
+					fullContent.WriteString(delta.Content)
+					txt := delta.Content
+					if strings.Contains(txt, "<think>") {
+						inThink = true
+						txt = strings.ReplaceAll(txt, "<think>", "")
+					}
+					if strings.Contains(txt, "</think>") {
+						parts := strings.SplitN(txt, "</think>", 2)
+						if parts[0] != "" {
+							emit("think", map[string]interface{}{"delta": parts[0], "step": globalStep})
+						}
+						inThink = false
+						thinkBuf.Reset()
+						if parts[1] != "" {
+							emit("text", map[string]interface{}{"delta": parts[1], "step": globalStep})
+						}
+					} else if inThink {
+						thinkBuf.WriteString(txt)
+						emit("think", map[string]interface{}{
+							"delta": txt,
+							"step":  globalStep,
+							"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
+						})
+						if thinkBuf.Len() > 2800 {
+							thinkBreakReason = "thinking exceeded 2800 chars without closing </think>"
+							break scanLoop
+						}
+						if hasRepeatedSubstring(thinkBuf.String(), 45, 3) {
+							thinkBreakReason = "thinking repeated a 45-char loop 3+ times"
+							break scanLoop
+						}
+					} else {
+						emit("text", map[string]interface{}{"delta": txt, "step": globalStep})
+					}
+				}
+				for _, tc := range delta.ToolCalls {
+					idx := tc.Index
+					if idx < 0 {
+						idx = 0
+					}
+					for len(toolCalls) <= idx {
+						toolCalls = append(toolCalls, &pendingToolCall{})
+					}
+					if tc.ID != "" && toolCalls[idx].ID != "" && tc.ID != toolCalls[idx].ID {
+						toolCalls = append(toolCalls, &pendingToolCall{})
+						idx = len(toolCalls) - 1
+					}
+					if tc.ID != "" {
+						toolCalls[idx].ID = tc.ID
+					}
+					if tc.Function.Name != "" {
+						toolCalls[idx].Name = tc.Function.Name
+					}
+					if tc.Function.Arguments != "" {
+						toolCalls[idx].Args.WriteString(tc.Function.Arguments)
+						argsStr := toolCalls[idx].Args.String()
+						if toolCalls[idx].Args.Len() > 12288 {
+							xmlLoopReason = "tool arguments exceeded 12288 bytes"
+							break scanLoop
+						}
+						if strings.Count(argsStr, "<function=") >= 2 {
+							xmlLoopReason = "repeated <function=> blocks"
+							break scanLoop
+						}
+						if strings.Count(argsStr, "<tool_call>") >= 2 {
+							xmlLoopReason = "repeated <tool_call> blocks"
+							break scanLoop
+						}
+					}
+				}
+			}
+			resp.Body.Close()
+			if thinkBreakReason != "" {
+				attemptAbortReason = "think circuit-breaker: " + thinkBreakReason
+				emit("text", map[string]interface{}{"delta": "\n[circuit-breaker] " + attemptAbortReason + "\n", "step": globalStep})
+				break
+			}
+			if xmlLoopReason != "" {
+				attemptAbortReason = "degenerate tool-call loop: " + xmlLoopReason
+				break
+			}
+
+			cleaned := stripThinkBlocks(fullContent.String())
+			if cleaned != "" {
+				lastSummary = truncateRunes(cleaned, 140)
+			}
+			asstMsg := map[string]interface{}{
+				"role":    "assistant",
+				"content": cleaned,
+			}
+			if len(toolCalls) > 0 {
+				var wireTCs []map[string]interface{}
+				for i, tc := range toolCalls {
+					if tc.ID == "" {
+						tc.ID = fmt.Sprintf("call_%d_%d", globalStep, i)
+					}
+					histArgs := tc.Args.String()
+					if !json.Valid([]byte(histArgs)) {
+						if cut := strings.Index(histArgs, "</parameter>"); cut >= 0 {
+							histArgs = histArgs[:cut]
+						}
+						if len(histArgs) > 512 {
+							histArgs = strings.ToValidUTF8(histArgs[:512], "")
+						}
+					}
+					wireTCs = append(wireTCs, map[string]interface{}{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]interface{}{
+							"name":      tc.Name,
+							"arguments": histArgs,
+						},
+					})
+				}
+				asstMsg["tool_calls"] = wireTCs
+			}
+			messages = append(messages, asstMsg)
+			if len(toolCalls) == 0 {
+				break
+			}
+			patchedThisTurn := false
+			for _, tc := range toolCalls {
+				rawArgs := tc.Args.String()
+				emit("tool_start", map[string]interface{}{
+					"step": globalStep,
+					"tool": tc.Name,
+					"args": rawArgs,
+				})
+				output, diffPreview, ok := s.execCoderTool(ctx, workDir, tc.Name, rawArgs)
+				if (tc.Name == "patch_file" || tc.Name == "replace_lines") && ok {
+					patchedThisTurn = true
+					lastSummary = summarizeCoderOutput(output)
+				}
+				emit("tool_done", map[string]interface{}{
+					"step":    globalStep,
+					"tool":    tc.Name,
+					"ok":      ok,
+					"summary": summarizeCoderOutput(output),
+					"diff":    diffPreview,
+				})
+				messages = append(messages, map[string]interface{}{
+					"role":         "tool",
+					"tool_call_id": tc.ID,
+					"content":      output,
+				})
+			}
+			if patchedThisTurn {
+				readOnlyStreak = 0
+			} else {
+				readOnlyStreak++
+				if readOnlyStreak >= 4 && messages[len(messages)-1]["role"] != "user" {
+					readOnlyStreak = 0
+					messages = append(messages, map[string]interface{}{
+						"role":    "user",
+						"content": "You have inspected several slices now. Call replace_lines or patch_file to apply the edit for this job.",
+					})
+				}
+			}
+		}
+
+		verifyErr := verifyJobTask(workDir, *job, beforeHash)
+		if attemptAbortReason != "" && verifyErr == "" {
+			verifyErr = attemptAbortReason
+		}
+		if verifyErr == "" {
+			job.Status = "done"
+			job.LastError = ""
+			if lastSummary != "" {
+				job.Summary = lastSummary
+			} else {
+				job.Summary = "Verified"
+			}
+			completedLedger = append(completedLedger, fmt.Sprintf("%s (%s): %s", job.ID, job.TargetFile, job.Summary))
+			emit("job_update", map[string]interface{}{"job": cloneJobTask(*job)})
+			continue
+		}
+
+		job.LastError = verifyErr
+		if job.Attempts < job.MaxAttempts {
+			job.Status = "retrying"
+			emit("job_update", map[string]interface{}{"job": cloneJobTask(*job)})
+			pending = append([]int{jobIdx}, pending...)
+		} else {
+			job.Status = "failed"
+			emit("job_update", map[string]interface{}{"job": cloneJobTask(*job)})
+		}
+	}
+
+	doneReason := "completed"
+	for _, j := range jobs {
+		if j.Status == "failed" {
+			doneReason = "completed_with_failures"
+			break
+		}
+	}
+	emit("done", map[string]interface{}{"reason": doneReason, "steps": globalStep})
 }
-emit("tool_done", map[string]interface{}{
-"step":    step,
-"tool":    tc.Name,
-"ok":      ok,
-"summary": summarizeCoderOutput(output),
-"diff":    diffPreview,
-})
-messages = append(messages, map[string]interface{}{
-"role":         "tool",
-"tool_call_id": tc.ID,
-"content":      output,
-})
+
+func cloneJobTask(j JobTask) JobTask {
+	cp := j
+	if j.MustContain != nil {
+		cp.MustContain = append([]string(nil), j.MustContain...)
+	}
+	return cp
 }
-if patchedThisTurn {
-readOnlyStreak = 0
-} else {
-readOnlyStreak++
-if readOnlyStreak >= 6 && messages[len(messages)-1]["role"] != "user" {
-readOnlyStreak = 0
-messages = append(messages, map[string]interface{}{
-"role":    "user",
-"content": "You have inspected several slices now. Call replace_lines or patch_file to apply your next concrete edit.",
-})
+
+func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, model, prompt, fileListHint string) []JobTask {
+	fallback := []JobTask{{
+		ID:           "job-1",
+		Title:        truncateRunes(prompt, 48),
+		Instructions: prompt,
+		RequireEdit:  false,
+		MaxAttempts:  2,
+		Status:       "queued",
+	}}
+
+	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	plannerSys := "Break the coding task into 3 to 5 small, single-block JobTask JSON objects (each touching ONE contiguous block under ~80 lines so it finishes in 3-5 tool steps). Output ONLY a JSON array with fields: id, title, target_file, line_hint, instructions, must_contain (string array), require_edit (bool). No markdown prose."
+	reqBody, _ := json.Marshal(map[string]interface{}{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "system", "content": plannerSys},
+			{"role": "user", "content": prompt + fileListHint},
+		},
+		"max_tokens":         1024,
+		"temperature":        0.15,
+		"presence_penalty":   0.4,
+		"repetition_penalty": 1.12,
+		"stream":             false,
+	})
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodPost, upstream, bytes.NewReader(reqBody))
+	if err != nil {
+		return fallback
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fallback
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fallback
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return fallback
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Choices) == 0 {
+		return fallback
+	}
+	content := stripThinkBlocks(parsed.Choices[0].Message.Content)
+	start := strings.IndexByte(content, '[')
+	end := strings.LastIndexByte(content, ']')
+	if start < 0 || end <= start {
+		return fallback
+	}
+	var jobs []JobTask
+	if json.Unmarshal([]byte(content[start:end+1]), &jobs) != nil || len(jobs) == 0 {
+		return fallback
+	}
+	if len(jobs) > 5 {
+		jobs = jobs[:5]
+	}
+	for i := range jobs {
+		if strings.TrimSpace(jobs[i].ID) == "" {
+			jobs[i].ID = fmt.Sprintf("job-%d", i+1)
+		}
+		if strings.TrimSpace(jobs[i].Title) == "" {
+			jobs[i].Title = fmt.Sprintf("Step %d", i+1)
+		}
+		if jobs[i].MaxAttempts <= 0 {
+			jobs[i].MaxAttempts = 2
+		}
+		jobs[i].Attempts = 0
+		jobs[i].Status = "queued"
+		jobs[i].LastError = ""
+		jobs[i].Summary = ""
+	}
+	return jobs
 }
+
+func fileSHA256(fullPath string) string {
+	b, err := os.ReadFile(fullPath)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
+
+func hasRepeatedSubstring(s string, windowLen, minRepeats int) bool {
+	if len(s) < windowLen*minRepeats {
+		return false
+	}
+	sub := s[len(s)-windowLen:]
+	return strings.Count(s, sub) >= minRepeats
 }
-emit("done", map[string]interface{}{"reason": "max_steps", "steps": maxSteps})
+
+var (
+	htmlScriptOpenRe  = regexp.MustCompile(`(?i)<script\b[^>]*>`)
+	htmlScriptCloseRe = regexp.MustCompile(`(?i)</script\s*>`)
+	htmlIDAttrRe      = regexp.MustCompile(`(?i)\bid\s*=\s*"([^"]+)"`)
+)
+
+func verifyJobTask(workDir string, task JobTask, beforeHash string) string {
+	if strings.TrimSpace(task.TargetFile) == "" {
+		if task.RequireEdit {
+			return "target file was not modified"
+		}
+		return ""
+	}
+	cleanWD := filepath.Clean(workDir)
+	full := filepath.Clean(filepath.Join(workDir, task.TargetFile))
+	lowWD := strings.ToLower(cleanWD)
+	lowFull := strings.ToLower(full)
+	if lowFull != lowWD && !strings.HasPrefix(lowFull, lowWD+string(filepath.Separator)) {
+		return fmt.Sprintf("target file escapes workspace: %s", task.TargetFile)
+	}
+
+	afterHash := fileSHA256(full)
+	if task.RequireEdit && afterHash == beforeHash {
+		return "target file was not modified"
+	}
+
+	rawBytes, err := os.ReadFile(full)
+	if err != nil {
+		if task.RequireEdit || len(task.MustContain) > 0 {
+			return fmt.Sprintf("cannot read %s: %v", task.TargetFile, err)
+		}
+		return ""
+	}
+	text := string(rawBytes)
+	for _, tok := range task.MustContain {
+		if tok != "" && !strings.Contains(text, tok) {
+			return fmt.Sprintf("missing required token %q in %s", tok, task.TargetFile)
+		}
+	}
+
+	ext := strings.ToLower(filepath.Ext(full))
+	if ext == ".html" {
+		opens := len(htmlScriptOpenRe.FindAllStringIndex(text, -1))
+		closes := len(htmlScriptCloseRe.FindAllStringIndex(text, -1))
+		if opens != closes {
+			return fmt.Sprintf("unbalanced <script> tags in %s (%d open, %d close)", task.TargetFile, opens, closes)
+		}
+		seen := map[string]bool{}
+		for _, m := range htmlIDAttrRe.FindAllStringSubmatch(text, -1) {
+			id := m[1]
+			if seen[id] {
+				return fmt.Sprintf("duplicate id=%q in %s", id, task.TargetFile)
+			}
+			seen[id] = true
+		}
+	} else if ext == ".go" {
+		fset := token.NewFileSet()
+		if _, err := parser.ParseFile(fset, full, rawBytes, parser.SkipObjectResolution); err != nil {
+			return fmt.Sprintf("go syntax error in %s: %v", task.TargetFile, err)
+		}
+	}
+	return ""
 }
 func (s *ProxyServer) execCoderTool(ctx context.Context, workDir, name, rawArgs string) (string, string, bool) {
 	var args map[string]interface{}

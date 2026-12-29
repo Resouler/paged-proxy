@@ -19,7 +19,7 @@
   .pill.busy { border-color:var(--warn); color:var(--warn); }
   .pill.idle { border-color:var(--good); color:var(--good); }
   .pill.bad { border-color:var(--bad); color:var(--bad); }
-  .quickbar { display:flex; gap:8px; flex-wrap:wrap; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:12px; position:sticky; top:8px; z-index:20; }
+  .quickbar { display:flex; gap:8px; flex-wrap:wrap; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:12px; position:sticky; top:0; z-index:50; }
   .quickbar button { flex:1 1 140px; min-height:38px; font-weight:600; }
   .tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:8px; }
   .tab-btn { background:var(--card); color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:8px 14px; cursor:pointer; font-family:inherit; font-size:12px; }
@@ -79,7 +79,6 @@
 
   <!-- Mobile PWA Thumb-Friendly Quick-Control Bar -->
   <div class="quickbar">
-    <button class="good" onclick="wakeGPU()">Wake GPU</button>
     <button class="danger" id="sleepBtn" onclick="sleeping ? wakeGPU() : sleepGPU()">Sleep GPU</button>
     <button class="danger" onclick="abortGeneration()">Abort Active Generation</button>
     <button class="primary" onclick="jumpAskTurtle()">Ask Turtle 🐢</button>
@@ -371,6 +370,9 @@
       <textarea id="coderPromptInput" rows="4" style="width:100%;font-family:inherit;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
     </div>
 
+    <div id="coderJobSlider" class="card" style="display:none;padding:10px 12px;margin-bottom:12px;"></div>
+    <div id="coderJobDetail" class="sub" style="display:none;margin:-6px 0 10px 0;padding:8px 10px;background:var(--card2);border:1px solid var(--border);border-radius:6px;"></div>
+
     <div id="coderFeed" style="display:flex;flex-direction:column;gap:8px;"></div>
   </div>
 
@@ -381,6 +383,8 @@
   let coderStepStart = 0;
   let coderTraceEvents = [];
   let coderTraceMeta = { repo: '', model: '', prompt: '', startedAt: '' };
+  let coderJobs = [];
+  let coderSelectedJobId = '';
 
   function escapeHtml(s) {
     return String(s == null ? '' : s)
@@ -396,9 +400,59 @@
     coderCurThinkEl = null;
     coderCurTextEl = null;
     coderTraceEvents = [];
+    coderJobs = [];
+    coderSelectedJobId = '';
+    renderJobQueue(coderJobs, 'coderJobSlider');
     if (clearServer) {
       fetch('/v1/coder/clear', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     }
+  }
+
+  function renderJobQueue(jobs, containerId) {
+    const el = $(containerId);
+    const detailEl = $('coderJobDetail');
+    if (!el) return;
+    if (!Array.isArray(jobs) || !jobs.length) {
+      el.style.display = 'none';
+      el.innerHTML = '';
+      if (detailEl) { detailEl.style.display = 'none'; detailEl.textContent = ''; }
+      return;
+    }
+    el.style.display = 'block';
+    const colorMap = {
+      queued: 'var(--muted)',
+      running: 'var(--accent)',
+      retrying: 'var(--warn)',
+      done: 'var(--good)',
+      failed: 'var(--bad)'
+    };
+    el.innerHTML = `<div style="display:flex;overflow-x:auto;gap:8px;padding-bottom:2px;">` + jobs.map((j, i) => {
+      const st = (j.status || 'queued').toLowerCase();
+      const col = colorMap[st] || 'var(--muted)';
+      const selBorder = coderSelectedJobId === j.id ? 'border-color:var(--accent);' : '';
+      const meta = [j.target_file || '', j.line_hint ? ('L' + j.line_hint) : ''].filter(Boolean).join(' · ');
+      return `<button type="button" onclick="selectCoderJob('${escapeHtml(j.id)}')" style="flex:0 0 auto;min-width:190px;max-width:260px;text-align:left;background:var(--card2);border:1px solid var(--border);${selBorder}border-radius:6px;padding:8px 10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span style="font-weight:700;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">#${i + 1} ${escapeHtml(j.title || j.id)}</span>
+          <span style="font-size:10px;font-weight:700;color:${col};border:1px solid ${col};border-radius:999px;padding:1px 6px;">${escapeHtml(st.toUpperCase())}</span>
+        </div>
+        ${meta ? `<div style="font-size:10px;color:var(--muted);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(meta)}</div>` : ''}
+      </button>`;
+    }).join('') + `</div>`;
+    const active = jobs.find(j => j.id === coderSelectedJobId);
+    if (detailEl && active && (active.last_error || active.summary)) {
+      detailEl.style.display = 'block';
+      detailEl.style.color = active.last_error ? 'var(--bad)' : 'var(--good)';
+      detailEl.textContent = `[${active.id}] ${active.last_error || active.summary}`;
+    } else if (detailEl) {
+      detailEl.style.display = 'none';
+      detailEl.textContent = '';
+    }
+  }
+
+  function selectCoderJob(id) {
+    coderSelectedJobId = coderSelectedJobId === id ? '' : id;
+    renderJobQueue(coderJobs, 'coderJobSlider');
   }
 
   function initCoderPromptDraft() {
@@ -437,6 +491,10 @@
       if (Array.isArray(d.events) && d.events.length) {
         clearCoderFeed(false);
         for (const ev of d.events) handleCoderEvent(ev);
+      }
+      if (Array.isArray(d.jobs) && d.jobs.length) {
+        coderJobs = d.jobs;
+        renderJobQueue(coderJobs, 'coderJobSlider');
       } else if (d.status && $('coderStatusPill')) {
         $('coderStatusPill').textContent = d.status;
       }
@@ -467,6 +525,14 @@
       '## Event Log',
       ''
     ];
+    if (coderJobs.length) {
+      lines.splice(lines.length - 2, 0, '## Job Queue', '');
+      for (const j of coderJobs) {
+        const note = j.last_error ? ` — Error: ${j.last_error}` : (j.summary ? ` — ${j.summary}` : '');
+        lines.splice(lines.length - 2, 0, `- **${j.id} [${(j.status || 'queued').toUpperCase()}]** ${j.title} (\`${j.target_file || '-'}\`${j.line_hint ? ` L${j.line_hint}` : ''})${note}`);
+      }
+      lines.splice(lines.length - 2, 0, '');
+    }
     let curType = '', curStep = null, curBuf = '';
     const flushBuf = () => {
       if (!curType) return;
@@ -487,6 +553,11 @@
         lines.push(`### Tool Done: \`${ev.tool || ''}\` (${ev.ok ? 'OK' : 'FAILED'}, Step ${ev.step || '?'})`, '', ev.summary || '');
         if (ev.diff) lines.push('', '```diff', ev.diff, '```');
         lines.push('');
+      } else if (ev.type === 'job_plan') {
+        lines.push(`- **[${ev.ts}] Job Plan:** ${(ev.jobs || []).length} tasks`);
+      } else if (ev.type === 'job_update' && ev.job) {
+        const j = ev.job;
+        lines.push(`- **[${ev.ts}] Job Update:** ${j.id} -> ${String(j.status || '').toUpperCase()}${j.last_error ? ` (${j.last_error})` : (j.summary ? ` (${j.summary})` : '')}`);
       } else if (ev.type === 'error') lines.push('### Error', '', ev.message || '', '');
       else if (ev.type === 'done') lines.push(`- **[${ev.ts}] Done:** ${ev.reason || 'done'}${ev.steps != null ? ` (${ev.steps} steps)` : ''}`);
       else lines.push(`- **[${ev.ts}] ${ev.type}:** ${JSON.stringify(ev)}`);
@@ -572,7 +643,18 @@
   function handleCoderEvent(ev) {
     coderTraceEvents.push({ ts: new Date().toISOString(), ...ev });
     const pill = $('coderStatusPill');
-    if (ev.type === 'status') {
+    if (ev.type === 'job_plan') {
+      coderJobs = Array.isArray(ev.jobs) ? ev.jobs : [];
+      renderJobQueue(coderJobs, 'coderJobSlider');
+    } else if (ev.type === 'job_update' && ev.job) {
+      const idx = coderJobs.findIndex(j => j.id === ev.job.id);
+      if (idx >= 0) coderJobs[idx] = ev.job;
+      else coderJobs.push(ev.job);
+      if (ev.job.status === 'running' || ev.job.status === 'retrying' || ev.job.status === 'failed') {
+        coderSelectedJobId = ev.job.id;
+      }
+      renderJobQueue(coderJobs, 'coderJobSlider');
+    } else if (ev.type === 'status') {
       pill.textContent = '● ' + (ev.phase || 'Working');
       pill.style.color = 'var(--good)';
       coderCurThinkEl = null;
