@@ -391,11 +391,60 @@
       .replace(/'/g, '&#39;');
   }
 
-  function clearCoderFeed() {
+  function clearCoderFeed(clearServer = true) {
     $('coderFeed').innerHTML = '';
     coderCurThinkEl = null;
     coderCurTextEl = null;
     coderTraceEvents = [];
+    if (clearServer) {
+      fetch('/v1/coder/clear', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+    }
+  }
+
+  function initCoderPromptDraft() {
+    const el = $('coderPromptInput');
+    if (!el) return;
+    try {
+      const saved = localStorage.getItem('coderPromptDraft');
+      if (saved && !el.value) el.value = saved;
+    } catch (_) {}
+    el.addEventListener('input', () => {
+      try { localStorage.setItem('coderPromptDraft', el.value); } catch (_) {}
+    });
+  }
+
+  async function restoreCoderLastRun() {
+    try {
+      const r = await fetch('/v1/coder/last-run', { credentials: 'same-origin' });
+      if (!r.ok) return;
+      const d = await r.json();
+      if (d.prompt && !$('coderPromptInput').value.trim()) {
+        $('coderPromptInput').value = d.prompt;
+      }
+      if (d.model && $('coderModelInput')) {
+        $('coderModelInput').value = d.model;
+      }
+      if (d.repo && $('coderRepoSelect')) {
+        const opts = Array.from($('coderRepoSelect').options);
+        if (opts.some(o => o.value === d.repo)) $('coderRepoSelect').value = d.repo;
+      }
+      coderTraceMeta = {
+        repo: d.repo || '',
+        model: d.model || '',
+        prompt: d.prompt || '',
+        startedAt: d.started_at || ''
+      };
+      if (Array.isArray(d.events) && d.events.length) {
+        clearCoderFeed(false);
+        for (const ev of d.events) handleCoderEvent(ev);
+      } else if (d.status && $('coderStatusPill')) {
+        $('coderStatusPill').textContent = d.status;
+      }
+      if (d.active && $('coderStatusPill')) {
+        $('coderStatusPill').textContent = '● ' + (d.status || 'Working');
+        $('coderStatusPill').style.color = 'var(--good)';
+      }
+    } catch (_) {}
   }
 
   function exportCoderTrace() {
@@ -473,7 +522,7 @@
     const repo = ($('coderRepoSelect').value || ($('repoSelect') && $('repoSelect').value) || 'paged-proxy').trim();
     const model = ($('coderModelInput').value || 'bonsai').trim();
 
-    clearCoderFeed();
+    clearCoderFeed(false);
     coderTraceMeta = { repo, model, prompt, startedAt: new Date().toISOString() };
     $('coderRunBtn').disabled = true;
     $('coderStopBtn').disabled = false;
@@ -1031,7 +1080,7 @@ async function abortGeneration() {
 }
 
 function refreshAll() { fetchStatus(); fetchPages(); }
-loadConfig(); loadRepos(); connectPhaseSSE(); refreshAll(); setInterval(refreshAll, 2500);
+initCoderPromptDraft(); loadConfig(); loadRepos().then(restoreCoderLastRun); connectPhaseSSE(); refreshAll(); setInterval(refreshAll, 2500);
 </script>
 </body>
 </html>

@@ -15,12 +15,19 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
 const totpSessionCookieName = "paged_proxy_2fa_session"
+const totpSessionsFile = "2fa_sessions.json"
+
+type persistedSessionsFile struct {
+	SessionKey string               `json:"session_key"`
+	Sessions   map[string]time.Time `json:"sessions"`
+}
 
 type rateLimitState struct {
 	failures    int
@@ -40,12 +47,73 @@ type RemoteAuthManager struct {
 func NewRemoteAuthManager(cs *ConfigStore, alerts *AlertDispatcher) *RemoteAuthManager {
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
-	return &RemoteAuthManager{
+	am := &RemoteAuthManager{
 		cfgStore:   cs,
 		alerts:     alerts,
 		sessionKey: key,
 		sessions:   make(map[string]time.Time),
 		attempts:   make(map[string]*rateLimitState),
+	}
+	am.loadSessionsLocked()
+	return am
+}
+
+func (am *RemoteAuthManager) loadSessionsLocked() {
+	raw, err := os.ReadFile(totpSessionsFile)
+	if err != nil {
+		return
+	}
+	var pf persistedSessionsFile
+	if err := json.Unmarshal(raw, &pf); err != nil {
+		return
+	}
+	keyBytes, err := hex.DecodeString(strings.TrimSpace(pf.SessionKey))
+	if err != nil || len(keyBytes) != 32 {
+		return
+	}
+	am.sessionKey = keyBytes
+	now := time.Now()
+	for tok, exp := range pf.Sessions {
+		if now.Before(exp) {
+			am.sessions[tok] = exp
+		}
+	}
+}
+
+func (am *RemoteAuthManager) saveSessionsLocked() {
+	now := time.Now()
+	active := make(map[string]time.Time, len(am.sessions))
+	for tok, exp := range am.sessions {
+		if now.Before(exp) {
+			active[tok] = exp
+		} else {
+			delete(am.sessions, tok)
+		}
+	}
+	payload, err := json.MarshalIndent(persistedSessionsFile{
+		SessionKey: hex.EncodeToString(am.sessionKey),
+		Sessions:   active,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(".", "2fa_sessions-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	_ = tmp.Chmod(0600)
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, totpSessionsFile); err != nil {
+		_ = os.Remove(tmpName)
 	}
 }
 
@@ -211,6 +279,7 @@ func (am *RemoteAuthManager) createSessionToken() string {
 		}
 	}
 	am.sessions[full] = now.Add(24 * time.Hour)
+	am.saveSessionsLocked()
 	am.mu.Unlock()
 	return full
 }
@@ -234,7 +303,10 @@ func (am *RemoteAuthManager) hasValidSession(r *http.Request) bool {
 	defer am.mu.Unlock()
 	exp, ok := am.sessions[c.Value]
 	if !ok || time.Now().After(exp) {
-		delete(am.sessions, c.Value)
+		if ok {
+			delete(am.sessions, c.Value)
+			am.saveSessionsLocked()
+		}
 		return false
 	}
 	return true

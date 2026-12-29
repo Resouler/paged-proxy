@@ -147,9 +147,14 @@ func main() {
 	go srv.StartIdlePrebaker(ctx)
 	go wd.StartLoop(ctx)
 
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/coder/last-run", srv.handleCoderLastRun)
+	mux.HandleFunc("/v1/coder/clear", srv.handleCoderClear)
+	mux.Handle("/", srv.Routes())
+
 	httpServer := &http.Server{
 		Addr:              listenAddr,
-		Handler:           authMgr.Middleware(srv.Routes()),
+		Handler:           authMgr.Middleware(mux),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 

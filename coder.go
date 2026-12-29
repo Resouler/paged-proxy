@@ -19,14 +19,110 @@ import (
 	"time"
 )
 
+type coderLastRun struct {
+	Repo      string                   `json:"repo"`
+	Model     string                   `json:"model"`
+	Prompt    string                   `json:"prompt"`
+	Status    string                   `json:"status"`
+	StartedAt string                   `json:"started_at"`
+	Events    []map[string]interface{} `json:"events"`
+}
+
 type coderSessionState struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	active bool
-	runID  uint64
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	active  bool
+	runID   uint64
+	lastRun coderLastRun
 }
 
 var activeCoder = &coderSessionState{}
+
+func recordCoderEvent(runID uint64, eventType string, payload map[string]interface{}) {
+	cp := make(map[string]interface{}, len(payload)+2)
+	for k, v := range payload {
+		cp[k] = v
+	}
+	cp["type"] = eventType
+	if _, ok := cp["ts"]; !ok {
+		cp["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	activeCoder.mu.Lock()
+	defer activeCoder.mu.Unlock()
+	if runID != 0 && activeCoder.runID != runID {
+		return
+	}
+	switch eventType {
+	case "status":
+		if phase, ok := payload["phase"].(string); ok && phase != "" {
+			activeCoder.lastRun.Status = phase
+		}
+	case "done":
+		if reason, ok := payload["reason"].(string); ok && reason != "" {
+			activeCoder.lastRun.Status = reason
+		} else {
+			activeCoder.lastRun.Status = "done"
+		}
+	case "error":
+		activeCoder.lastRun.Status = "error"
+	}
+	if (eventType == "think" || eventType == "text") && len(activeCoder.lastRun.Events) > 0 {
+		last := activeCoder.lastRun.Events[len(activeCoder.lastRun.Events)-1]
+		if last["type"] == eventType && last["step"] == cp["step"] {
+			prevDelta, _ := last["delta"].(string)
+			curDelta, _ := cp["delta"].(string)
+			last["delta"] = prevDelta + curDelta
+			if tps, ok := cp["tps"]; ok {
+				last["tps"] = tps
+			}
+			last["ts"] = cp["ts"]
+			return
+		}
+	}
+	if len(activeCoder.lastRun.Events) < 1000 {
+		activeCoder.lastRun.Events = append(activeCoder.lastRun.Events, cp)
+	}
+}
+
+func (s *ProxyServer) handleCoderLastRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET required", http.StatusMethodNotAllowed)
+		return
+	}
+	activeCoder.mu.Lock()
+	events := make([]map[string]interface{}, len(activeCoder.lastRun.Events))
+	for i, ev := range activeCoder.lastRun.Events {
+		cp := make(map[string]interface{}, len(ev))
+		for k, v := range ev {
+			cp[k] = v
+		}
+		events[i] = cp
+	}
+	resp := map[string]interface{}{
+		"active":     activeCoder.active,
+		"repo":       activeCoder.lastRun.Repo,
+		"model":      activeCoder.lastRun.Model,
+		"prompt":     activeCoder.lastRun.Prompt,
+		"status":     activeCoder.lastRun.Status,
+		"started_at": activeCoder.lastRun.StartedAt,
+		"events":     events,
+	}
+	activeCoder.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *ProxyServer) handleCoderClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	activeCoder.mu.Lock()
+	activeCoder.lastRun = coderLastRun{Events: []map[string]interface{}{}}
+	activeCoder.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"cleared"}`))
+}
 
 type coderRunReq struct {
 	Repo     string `json:"repo"`
@@ -123,7 +219,19 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 	myRunID := activeCoder.runID
 	activeCoder.cancel = cancel
 	activeCoder.active = true
+	activeCoder.lastRun = coderLastRun{
+		Repo:      req.Repo,
+		Model:     req.Model,
+		Prompt:    req.Prompt,
+		Status:    "running",
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+		Events:    []map[string]interface{}{},
+	}
 	activeCoder.mu.Unlock()
+	emit := func(eventType string, payload map[string]interface{}) {
+		emitCoderEvent(w, flusher, eventType, payload)
+		recordCoderEvent(myRunID, eventType, payload)
+	}
 	defer func() {
 		activeCoder.mu.Lock()
 		if activeCoder.runID == myRunID {
@@ -173,6 +281,7 @@ You have ONLY 5 tools:
 5. run_cmd(command) — run a shell command in the workspace.
 
 Rules:
+- Call ONLY ONE tool per response. Never emit multiple <tool_call> blocks in a single turn.
 - Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.
 - Do NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly.`, workDir, fileListHint, envRule)
 
@@ -262,7 +371,7 @@ Rules:
 		{"role": "user", "content": req.Prompt},
 	}
 
-	emitCoderEvent(w, flusher, "status", map[string]interface{}{
+	emit("status", map[string]interface{}{
 		"phase":   "Starting 8GB Coder",
 		"step":    0,
 		"workdir": workDir,
@@ -292,7 +401,7 @@ Rules:
 	// maxSteps <= 0 means unlimited (runs until finished or Stop is clicked)
 	for step := 1; maxSteps <= 0 || step <= maxSteps; step++ {
 		if ctx.Err() != nil {
-			emitCoderEvent(w, flusher, "done", map[string]interface{}{"reason": "stopped"})
+			emit("done", map[string]interface{}{"reason": "stopped"})
 			return
 		}
 
@@ -301,7 +410,7 @@ Rules:
 		if wasTrimmed && len(progressLog) > 0 {
 			messages[1]["content"] = basePrompt + "\n\n[Earlier Actions (compacted — DO NOT repeat failed/completed steps):\n- " + strings.Join(progressLog, "\n- ") + "]"
 		}
-		emitCoderEvent(w, flusher, "status", map[string]interface{}{
+		emit("status", map[string]interface{}{
 			"phase": fmt.Sprintf("Step %d · Generating", step),
 			"step":  step,
 		})
@@ -332,13 +441,13 @@ Rules:
 		}
 		resp, err := httpClient.Do(httpReq)
 		if err != nil {
-			emitCoderEvent(w, flusher, "error", map[string]interface{}{"message": err.Error()})
+			emit("error", map[string]interface{}{"message": err.Error()})
 			return
 		}
 		if resp.StatusCode >= 400 {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
-			emitCoderEvent(w, flusher, "error", map[string]interface{}{
+			emit("error", map[string]interface{}{
 				"message": fmt.Sprintf("backend HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody))),
 			})
 			return
@@ -354,9 +463,11 @@ Rules:
 		inThink := false
 		stepStart := time.Now()
 		tokCount := 0
+		xmlLoopReason := ""
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 256*1024), 4*1024*1024)
+	scanLoop:
 		for scanner.Scan() {
 			line := scanner.Text()
 			if !strings.HasPrefix(line, "data: ") {
@@ -388,7 +499,7 @@ Rules:
 			delta := chunk.Choices[0].Delta
 			if delta.Reasoning != "" {
 				tokCount++
-				emitCoderEvent(w, flusher, "think", map[string]interface{}{
+				emit("think", map[string]interface{}{
 					"delta": delta.Reasoning,
 					"step":  step,
 					"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
@@ -405,20 +516,20 @@ Rules:
 				if strings.Contains(txt, "</think>") {
 					parts := strings.SplitN(txt, "</think>", 2)
 					if parts[0] != "" {
-						emitCoderEvent(w, flusher, "think", map[string]interface{}{"delta": parts[0], "step": step})
+						emit("think", map[string]interface{}{"delta": parts[0], "step": step})
 					}
 					inThink = false
 					if parts[1] != "" {
-						emitCoderEvent(w, flusher, "text", map[string]interface{}{"delta": parts[1], "step": step})
+						emit("text", map[string]interface{}{"delta": parts[1], "step": step})
 					}
 				} else if inThink {
-					emitCoderEvent(w, flusher, "think", map[string]interface{}{
+					emit("think", map[string]interface{}{
 						"delta": txt,
 						"step":  step,
 						"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
 					})
 				} else {
-					emitCoderEvent(w, flusher, "text", map[string]interface{}{"delta": txt, "step": step})
+					emit("text", map[string]interface{}{"delta": txt, "step": step})
 				}
 			}
 			for _, tc := range delta.ToolCalls {
@@ -441,10 +552,29 @@ toolCalls[idx].Name = tc.Function.Name
 }
 if tc.Function.Arguments != "" {
 toolCalls[idx].Args.WriteString(tc.Function.Arguments)
+argsStr := toolCalls[idx].Args.String()
+if toolCalls[idx].Args.Len() > 12288 {
+xmlLoopReason = "tool arguments exceeded 12288 bytes"
+break scanLoop
+}
+if strings.Count(argsStr, "<function=") >= 2 {
+xmlLoopReason = "repeated <function=> blocks"
+break scanLoop
+}
+if strings.Count(argsStr, "<tool_call>") >= 2 {
+xmlLoopReason = "repeated <tool_call> blocks"
+break scanLoop
+}
 }
 }
 }
 resp.Body.Close()
+if xmlLoopReason != "" {
+emit("error", map[string]interface{}{
+"message": fmt.Sprintf("Aborted degenerate tool-call loop (%s). Please retry with a narrower instruction.", xmlLoopReason),
+})
+return
+}
 // Record assistant message
 asstMsg := map[string]interface{}{
 "role":    "assistant",
@@ -456,12 +586,21 @@ for i, tc := range toolCalls {
 if tc.ID == "" {
 tc.ID = fmt.Sprintf("call_%d_%d", step, i)
 }
+histArgs := tc.Args.String()
+if !json.Valid([]byte(histArgs)) {
+if cut := strings.Index(histArgs, "</parameter>"); cut >= 0 {
+histArgs = histArgs[:cut]
+}
+if len(histArgs) > 512 {
+histArgs = strings.ToValidUTF8(histArgs[:512], "")
+}
+}
 wireTCs = append(wireTCs, map[string]interface{}{
 "id":   tc.ID,
 "type": "function",
 "function": map[string]interface{}{
 "name":      tc.Name,
-"arguments": tc.Args.String(),
+"arguments": histArgs,
 },
 })
 }
@@ -469,7 +608,7 @@ asstMsg["tool_calls"] = wireTCs
 }
 messages = append(messages, asstMsg)
 if len(toolCalls) == 0 {
-emitCoderEvent(w, flusher, "done", map[string]interface{}{
+emit("done", map[string]interface{}{
 "reason": "completed",
 "steps":  step,
 })
@@ -478,7 +617,7 @@ return
 patchedThisTurn := false
 for _, tc := range toolCalls {
 rawArgs := tc.Args.String()
-emitCoderEvent(w, flusher, "tool_start", map[string]interface{}{
+emit("tool_start", map[string]interface{}{
 "step": step,
 "tool": tc.Name,
 "args": rawArgs,
@@ -498,7 +637,7 @@ output, diffPreview, ok := s.execCoderTool(ctx, workDir, tc.Name, rawArgs)
 if (tc.Name == "patch_file" || tc.Name == "replace_lines") && ok {
 patchedThisTurn = true
 }
-emitCoderEvent(w, flusher, "tool_done", map[string]interface{}{
+emit("tool_done", map[string]interface{}{
 "step":    step,
 "tool":    tc.Name,
 "ok":      ok,
@@ -524,7 +663,7 @@ messages = append(messages, map[string]interface{}{
 }
 }
 }
-emitCoderEvent(w, flusher, "done", map[string]interface{}{"reason": "max_steps", "steps": maxSteps})
+emit("done", map[string]interface{}{"reason": "max_steps", "steps": maxSteps})
 }
 func (s *ProxyServer) execCoderTool(ctx context.Context, workDir, name, rawArgs string) (string, string, bool) {
 	var args map[string]interface{}
