@@ -1095,12 +1095,42 @@ async function loadRepos() {
   if ($('coderRepoSelect')) $('coderRepoSelect').innerHTML = opts;
 }
 
+function toggleRawDiff() {
+  const el = $('repoDiffOut');
+  if (!el) return;
+  el.style.display = (el.style.display === 'none' || !el.style.display) ? 'block' : 'none';
+}
+
+function populateRepoDiff(d) {
+  if (!d || typeof d !== 'object') return;
+  if ($('repoBranchBadge')) $('repoBranchBadge').textContent = d.branch || '-';
+  if ($('repoPathText')) $('repoPathText').textContent = d.path || '-';
+  const statusLines = String(d.status || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if ($('repoChangedFilesBadge')) {
+    $('repoChangedFilesBadge').textContent = `${statusLines.length} ${statusLines.length === 1 ? 'file' : 'files'} changed`;
+  }
+  const findings = Array.isArray(d.secret_findings) ? d.secret_findings : [];
+  const secEl = $('repoSecretsBadge');
+  if (secEl) {
+    secEl.textContent = `${findings.length} ${findings.length === 1 ? 'secret' : 'secrets'}`;
+    secEl.className = 'badge ' + (findings.length > 0 ? '--bad' : '--ok');
+  }
+  if ($('repoPrettyDiff')) {
+    const parts = [];
+    if (statusLines.length) parts.push('Changed files:\n' + statusLines.join('\n'));
+    if (d.diff) parts.push(d.diff);
+    if (findings.length) parts.push('Secret findings:\n' + JSON.stringify(findings, null, 2));
+    $('repoPrettyDiff').textContent = parts.length ? parts.join('\n\n') : 'Working tree clean (0 changes).';
+  }
+  if ($('repoDiffOut')) $('repoDiffOut').textContent = JSON.stringify(d, null, 2);
+}
+
 async function importRepo() {
   const repo_url = $('repoURLInput').value.trim();
   if (!repo_url) return;
   const r = await fetch('/v1/projects/import', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repo_url, use_fork:$('repoForkChk').checked}) });
   const txt = await r.text();
-  $('repoDiffOut').textContent = txt;
+  try { populateRepoDiff(JSON.parse(txt)); } catch (_) { if ($('repoDiffOut')) $('repoDiffOut').textContent = txt; }
   await loadRepos();
   toast('Repository imported to turtle-agent-work.');
 }
@@ -1110,8 +1140,7 @@ async function refreshRepoDiff() {
   if (!repo) return;
   const r = await fetch('/v1/projects/diff?repo=' + encodeURIComponent(repo));
   const d = await r.json();
-  $('repoStatusSub').textContent = `Branch: ${d.branch || '-'} | Secrets Flagged: ${(d.secret_findings||[]).length}`;
-  $('repoDiffOut').textContent = JSON.stringify(d, null, 2);
+  populateRepoDiff(d);
 }
 
 async function commitAndPush(push) {
@@ -1120,7 +1149,7 @@ async function commitAndPush(push) {
   const message = $('commitMsgInput').value.trim();
   const r = await fetch('/v1/projects/push', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repo, message, push}) });
   const d = await r.json();
-  $('repoDiffOut').textContent = JSON.stringify(d, null, 2);
+  populateRepoDiff(d);
   toast(d.blocked ? 'BLOCKED: Secret detected!' : (push ? 'Committed & pushed!' : 'Committed locally.'));
 }
 
@@ -1129,7 +1158,9 @@ async function resetRepo() {
   if (!repo) return;
   if (!confirm(`Confirm hard reset of ${repo} (turtle-agent-work)?`)) return;
   const r = await fetch('/v1/projects/push', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repo, reset:true, confirm:true}) });
-  $('repoDiffOut').textContent = await r.text();
+  const txt = await r.text();
+  try { populateRepoDiff(JSON.parse(txt)); } catch (_) { if ($('repoDiffOut')) $('repoDiffOut').textContent = txt; }
+  await refreshRepoDiff();
   toast('Branch reset.');
 }
 
