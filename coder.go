@@ -940,8 +940,11 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	if !enablePlanner {
 		return fallback, "planner disabled"
 	}
-
-	pctx, cancel := context.WithTimeout(ctx, 180*time.Second)
+		timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = 180 * time.Second
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	structMap := scanStructuralLines(workDir, targetFile)
