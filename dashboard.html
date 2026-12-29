@@ -316,6 +316,7 @@
           <select id="repoSelect" style="flex:1;" onchange="refreshRepoDiff()"></select>
           <button onclick="refreshRepoDiff()">View Diff &amp; Scan Secrets</button>
           <button class="danger" onclick="resetRepo()">Reset Branch</button>
+          <button class="primary" onclick="syncRepoOrigin()">Sync to Origin</button>
         </div>
         <div class="row" style="margin-bottom:8px;">
           <input id="commitMsgInput" type="text" style="flex:1;" placeholder="Commit message..." />
@@ -1162,6 +1163,16 @@ async function resetRepo() {
   try { populateRepoDiff(JSON.parse(txt)); } catch (_) { if ($('repoDiffOut')) $('repoDiffOut').textContent = txt; }
   await refreshRepoDiff();
   toast('Branch reset.');
+}
+
+async function syncRepoOrigin() {
+  const repo = $('repoSelect').value;
+  if (!repo) return;
+  if (!confirm('Sync turtle-agent-work with origin/main?')) return;
+  const r = await fetch('/v1/projects/push', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repo, sync: true, confirm: true}) });
+  const d = await r.json();
+  populateRepoDiff(d);
+  toast('Synced turtle-agent-work with origin/main.');
 }
 
 function renderVaultStatus(v) {

@@ -654,14 +654,14 @@ func (vm *VaultManager) ImportGitRepo(repoURL string, useFork bool) (map[string]
 		}
 		if !forked {
 			if out, cErr := runGit("", "clone", repoURL, dest); cErr != nil {
-				return nil, fmt.Errorf("git clone failed: %s (%w)", out, cErr)
+				return nil, fmt.Errorf("git clone failed: %s (%v)", out, cErr)
 			}
 		}
 	}
 
 	baseRef := resolveSyncBaseRef(dest)
 	if out, bErr := runGit(dest, "checkout", "-B", "turtle-agent-work", baseRef); bErr != nil {
-		return nil, fmt.Errorf("git checkout turtle-agent-work (%s) failed: %s (%w)", baseRef, out, bErr)
+		return nil, fmt.Errorf("git checkout turtle-agent-work (%s) failed: %s (%v)", baseRef, out, bErr)
 	}
 	branch, _ := runGit(dest, "rev-parse", "--abbrev-ref", "HEAD")
 	status, _ := runGit(dest, "status", "--short")
@@ -727,7 +727,7 @@ func (vm *VaultManager) CommitAndPushGitRepo(repoName, commitMsg string, pushRem
 
 	commitOut, cErr := runGit(dest, "commit", "-m", commitMsg)
 	if cErr != nil && !strings.Contains(strings.ToLower(commitOut), "nothing to commit") {
-		return nil, fmt.Errorf("git commit failed: %s (%w)", commitOut, cErr)
+		return nil, fmt.Errorf("git commit failed: %s (%v)", commitOut, cErr)
 	}
 	pushOut := "skipped (local commit only)"
 	if pushRemote {
@@ -737,7 +737,7 @@ func (vm *VaultManager) CommitAndPushGitRepo(repoName, commitMsg string, pushRem
 		}
 		out, pErr := runGit(dest, "push", "-u", "origin", branch)
 		if pErr != nil {
-			return nil, fmt.Errorf("git push failed: %s (%w)", out, pErr)
+			return nil, fmt.Errorf("git push failed: %s (%v)", out, pErr)
 		}
 		pushOut = out
 	}
@@ -762,10 +762,10 @@ func (vm *VaultManager) ResetGitRepo(repoName string, confirm bool) error {
 	}
 	baseRef := resolveSyncBaseRef(dest)
 	if out, err := runGit(dest, "checkout", "-B", "turtle-agent-work", baseRef); err != nil {
-		return fmt.Errorf("git checkout failed: %s (%w)", out, err)
+		return fmt.Errorf("git checkout failed: %s (%v)", out, err)
 	}
 	if out, err := runGit(dest, "reset", "--hard", baseRef); err != nil {
-		return fmt.Errorf("git reset failed: %s (%w)", out, err)
+		return fmt.Errorf("git reset failed: %s (%v)", out, err)
 	}
 	_, _ = runGit(dest, "clean", "-fd")
 	return nil
@@ -847,6 +847,7 @@ func (vm *VaultManager) HandleProjectsPush(w http.ResponseWriter, r *http.Reques
 		Push    bool   `json:"push"`
 		Reset   bool   `json:"reset"`
 		Confirm bool   `json:"confirm"`
+		Sync    bool   `json:"sync"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -859,6 +860,42 @@ func (vm *VaultManager) HandleProjectsPush(w http.ResponseWriter, r *http.Reques
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"reset": true, "repo": req.Repo})
+		return
+	}
+	if req.Sync && req.Confirm {
+		cfg := vm.cfgStore.Get()
+		repoDir, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, req.Repo)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if out, err := runGit(repoDir, "fetch", "origin"); err != nil {
+			http.Error(w, fmt.Sprintf("git fetch failed: %s (%v)", out, err), http.StatusBadRequest)
+			return
+		}
+		if _, err := runGit(repoDir, "checkout", "-f", "-B", "main", "origin/main"); err != nil {
+			if out2, err2 := runGit(repoDir, "checkout", "-f", "-B", "main", "origin/master"); err2 != nil {
+				http.Error(w, fmt.Sprintf("git checkout failed: %s (%v)", out2, err2), http.StatusBadRequest)
+				return
+			}
+		}
+		if out, err := runGit(repoDir, "checkout", "-f", "-B", "turtle-agent-work", "main"); err != nil {
+			http.Error(w, fmt.Sprintf("git checkout failed: %s (%v)", out, err), http.StatusBadRequest)
+			return
+		}
+		branch, _ := runGit(repoDir, "rev-parse", "--abbrev-ref", "HEAD")
+		status, _ := runGit(repoDir, "status", "--short")
+		diff, _ := runGit(repoDir, "diff")
+		findings := ScanGitDiffForSecrets(diff)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"repo":            req.Repo,
+			"path":            repoDir,
+			"branch":          branch,
+			"status":          status,
+			"diff":            diff,
+			"secret_findings": findings,
+		})
 		return
 	}
 	res, err := vm.CommitAndPushGitRepo(req.Repo, req.Message, req.Push)
