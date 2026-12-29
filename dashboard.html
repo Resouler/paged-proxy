@@ -379,6 +379,9 @@
           <label class="sub" style="margin:0;">Max Attempts: <input id="coderMaxAttempts" type="number" min="1" style="width:65px;" /></label>
           <label class="sub" style="margin:0;">Repetition Penalty: <input id="coderRepPenalty" type="number" step="0.01" min="0.5" style="width:75px;" /></label>
           <label class="sub" style="margin:0;">Presence Penalty: <input id="coderPresPenalty" type="number" step="0.05" min="0" style="width:75px;" /></label>
+          <label class="sub" style="margin:0;">Planner Max Tokens: <input id="coderPlannerMaxTokens" type="number" min="256" style="width:85px;" /></label>
+          <label class="sub" style="margin:0;">Loop Window Chars (0=off): <input id="coderLoopChars" type="number" min="0" style="width:75px;" /></label>
+          <label class="sub" style="margin:0;">Loop Repeats: <input id="coderLoopRepeats" type="number" min="2" style="width:65px;" /></label>
           <label class="sub" style="margin:0;"><input id="coderEnablePlanner" type="checkbox" /> Enable Job Planner</label>
           <label class="sub" style="margin:0;"><input id="coderEnableRunCmd" type="checkbox" /> Allow run_cmd</label>
         </div>
@@ -593,7 +596,7 @@
         if (ev.diff) lines.push('', '```diff', ev.diff, '```');
         lines.push('');
       } else if (ev.type === 'job_plan') {
-        lines.push(`- **[${ev.ts}] Job Plan:** ${(ev.jobs || []).length} tasks`);
+        lines.push(`- **[${ev.ts}] Job Plan:** ${(ev.jobs || []).length} tasks${ev.note ? ` (${ev.note})` : ''}`);
       } else if (ev.type === 'job_update' && ev.job) {
         const j = ev.job;
         lines.push(`- **[${ev.ts}] Job Update:** ${j.id} -> ${String(j.status || '').toUpperCase()}${j.last_error ? ` (${j.last_error})` : (j.summary ? ` (${j.summary})` : '')}`);
@@ -933,6 +936,9 @@ function populateCoderTuning(cfg) {
   if ($('coderMaxAttempts')) $('coderMaxAttempts').value = am.coder_max_attempts ?? 2;
   if ($('coderRepPenalty')) $('coderRepPenalty').value = am.coder_repetition_penalty ?? 1.12;
   if ($('coderPresPenalty')) $('coderPresPenalty').value = am.coder_presence_penalty ?? 0.4;
+  if ($('coderPlannerMaxTokens')) $('coderPlannerMaxTokens').value = am.coder_planner_max_tokens ?? 2048;
+  if ($('coderLoopChars')) $('coderLoopChars').value = am.coder_loop_chars ?? 120;
+  if ($('coderLoopRepeats')) $('coderLoopRepeats').value = am.coder_loop_repeats ?? 4;
   if ($('coderEnablePlanner')) $('coderEnablePlanner').checked = am.coder_enable_planner !== false;
   if ($('coderEnableRunCmd')) $('coderEnableRunCmd').checked = !!am.coder_enable_run_cmd;
   if ($('coderWorkerStyle')) $('coderWorkerStyle').value = am.coder_worker_style || DEFAULT_CODER_WORKER_STYLE;
@@ -955,6 +961,9 @@ async function saveCoderTuning() {
   currentCfg.agent_mode.coder_max_attempts = Math.max(1, parseInt($('coderMaxAttempts').value || '2', 10));
   currentCfg.agent_mode.coder_repetition_penalty = Math.max(0.5, parseFloat($('coderRepPenalty').value || '1.12'));
   currentCfg.agent_mode.coder_presence_penalty = Math.max(0, parseFloat($('coderPresPenalty').value || '0.4'));
+  currentCfg.agent_mode.coder_planner_max_tokens = Math.max(256, parseInt($('coderPlannerMaxTokens').value || '2048', 10));
+  currentCfg.agent_mode.coder_loop_chars = Math.max(0, parseInt($('coderLoopChars').value || '120', 10));
+  currentCfg.agent_mode.coder_loop_repeats = Math.max(2, parseInt($('coderLoopRepeats').value || '4', 10));
   currentCfg.agent_mode.coder_enable_planner = !!$('coderEnablePlanner').checked;
   currentCfg.agent_mode.coder_enable_run_cmd = !!$('coderEnableRunCmd').checked;
   currentCfg.agent_mode.coder_worker_style = $('coderWorkerStyle').value.trim() || DEFAULT_CODER_WORKER_STYLE;

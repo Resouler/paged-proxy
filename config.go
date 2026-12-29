@@ -74,6 +74,9 @@ type AgentModeConfig struct {
 	CoderMaxAttempts        int     `json:"coder_max_attempts"`
 	CoderRepetitionPenalty  float64 `json:"coder_repetition_penalty"`
 	CoderPresencePenalty    float64 `json:"coder_presence_penalty"`
+	CoderLoopChars          int     `json:"coder_loop_chars"`
+	CoderLoopRepeats        int     `json:"coder_loop_repeats"`
+	CoderPlannerMaxTokens   int     `json:"coder_planner_max_tokens"`
 	CoderEnablePlanner      bool    `json:"coder_enable_planner"`
 	CoderEnableRunCmd       bool    `json:"coder_enable_run_cmd"`
 	CoderWorkerStyle        string  `json:"coder_worker_style"`
@@ -305,6 +308,9 @@ func defaultConfig() ProxyConfig {
 			CoderMaxAttempts:        2,
 			CoderRepetitionPenalty:  1.12,
 			CoderPresencePenalty:    0.4,
+			CoderLoopChars:          120,
+			CoderLoopRepeats:        4,
+			CoderPlannerMaxTokens:   2048,
 			CoderEnablePlanner:      true,
 			CoderEnableRunCmd:       false,
 			CoderWorkerStyle:        defaultCoderWorkerStyle,
@@ -528,6 +534,15 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 	}
 	if cfg.AgentMode.CoderPresencePenalty < 0 {
 		cfg.AgentMode.CoderPresencePenalty = def.AgentMode.CoderPresencePenalty
+	}
+	if cfg.AgentMode.CoderLoopChars < 0 {
+		cfg.AgentMode.CoderLoopChars = def.AgentMode.CoderLoopChars
+	}
+	if cfg.AgentMode.CoderLoopRepeats <= 1 {
+		cfg.AgentMode.CoderLoopRepeats = def.AgentMode.CoderLoopRepeats
+	}
+	if cfg.AgentMode.CoderPlannerMaxTokens <= 0 {
+		cfg.AgentMode.CoderPlannerMaxTokens = def.AgentMode.CoderPlannerMaxTokens
 	}
 	if strings.TrimSpace(cfg.AgentMode.CoderWorkerStyle) == "" {
 		cfg.AgentMode.CoderWorkerStyle = def.AgentMode.CoderWorkerStyle

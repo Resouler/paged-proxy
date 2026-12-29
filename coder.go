@@ -463,12 +463,24 @@ Behavioral Rules:
 	if presPenalty < 0 {
 		presPenalty = 0.4
 	}
+	loopChars := cfg.AgentMode.CoderLoopChars
+	if loopChars < 0 {
+		loopChars = 120
+	}
+	loopRepeats := cfg.AgentMode.CoderLoopRepeats
+	if loopRepeats <= 1 {
+		loopRepeats = 4
+	}
+	plannerMaxTokens := cfg.AgentMode.CoderPlannerMaxTokens
+	if plannerMaxTokens <= 0 {
+		plannerMaxTokens = 2048
+	}
 	plannerStyle := strings.TrimSpace(cfg.AgentMode.CoderPlannerStyle)
 	if plannerStyle == "" {
 		plannerStyle = defaultCoderPlannerStyle
 	}
-	jobs := planCoderJobs(ctx, httpClient, upstream, apiKey, req.Model, workDir, req.Prompt, fileListHint, cfg.AgentMode.CoderEnablePlanner, plannerStyle, maxAttempts, repPenalty, presPenalty)
-	emit("job_plan", map[string]interface{}{"jobs": jobs})
+	jobs, planNote := planCoderJobs(ctx, httpClient, upstream, apiKey, req.Model, workDir, req.Prompt, fileListHint, cfg.AgentMode.CoderEnablePlanner, plannerStyle, maxAttempts, plannerMaxTokens, repPenalty, presPenalty)
+	emit("job_plan", map[string]interface{}{"jobs": jobs, "note": planNote})
 
 	perAttemptSteps := cfg.AgentMode.CoderStepsPerJob
 	if perAttemptSteps <= 0 {
@@ -655,8 +667,8 @@ Behavioral Rules:
 						thinkBreakReason = fmt.Sprintf("thinking exceeded %d chars without closing </think>", thinkCharLimit)
 						break scanLoop
 					}
-					if hasRepeatedSubstring(thinkBuf.String(), 45, 3) {
-						thinkBreakReason = "thinking repeated a 45-char loop 3+ times"
+					if loopChars > 0 && hasRepeatedSubstring(stripThinkMarkup(thinkBuf.String()), loopChars, loopRepeats) {
+						thinkBreakReason = fmt.Sprintf("thinking repeated a %d-char loop %d+ times", loopChars, loopRepeats)
 						break scanLoop
 					}
 				}
@@ -689,8 +701,8 @@ Behavioral Rules:
 							thinkBreakReason = fmt.Sprintf("thinking exceeded %d chars without closing </think>", thinkCharLimit)
 							break scanLoop
 						}
-						if hasRepeatedSubstring(thinkBuf.String(), 45, 3) {
-							thinkBreakReason = "thinking repeated a 45-char loop 3+ times"
+						if loopChars > 0 && hasRepeatedSubstring(stripThinkMarkup(thinkBuf.String()), loopChars, loopRepeats) {
+							thinkBreakReason = fmt.Sprintf("thinking repeated a %d-char loop %d+ times", loopChars, loopRepeats)
 							break scanLoop
 						}
 					} else {
@@ -914,7 +926,7 @@ func scanStructuralLines(workDir, targetFile string) string {
 	return fmt.Sprintf("\nStructural line map of %s:\n%s", targetFile, strings.Join(hits, "\n"))
 }
 
-func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, model, workDir, prompt, fileListHint string, enablePlanner bool, plannerStyle string, maxAttempts int, repPenalty, presPenalty float64) []JobTask {
+func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, model, workDir, prompt, fileListHint string, enablePlanner bool, plannerStyle string, maxAttempts int, plannerMaxTokens int, repPenalty, presPenalty float64) ([]JobTask, string) {
 	targetFile := detectTargetFileFromPrompt(prompt)
 	fallback := []JobTask{{
 		ID:           "job-1",
@@ -926,7 +938,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		Status:       "queued",
 	}}
 	if !enablePlanner {
-		return fallback
+		return fallback, "planner disabled"
 	}
 
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -940,7 +952,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 			{"role": "system", "content": plannerSys},
 			{"role": "user", "content": prompt + fileListHint},
 		},
-		"max_tokens":         1024,
+		"max_tokens":         plannerMaxTokens,
 		"temperature":        0.15,
 		"presence_penalty":   presPenalty,
 		"repetition_penalty": repPenalty,
@@ -949,7 +961,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 
 	req, err := http.NewRequestWithContext(pctx, http.MethodPost, upstream, bytes.NewReader(reqBody))
 	if err != nil {
-		return fallback
+		return fallback, "fallback: planner request build failed"
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
@@ -957,15 +969,15 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fallback
+		return fallback, fmt.Sprintf("fallback: planner request failed (%v)", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fallback
+		return fallback, fmt.Sprintf("fallback: planner HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
-		return fallback
+		return fallback, fmt.Sprintf("fallback: planner read failed (%v)", err)
 	}
 	var parsed struct {
 		Choices []struct {
@@ -975,7 +987,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		} `json:"choices"`
 	}
 	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Choices) == 0 {
-		return fallback
+		return fallback, "fallback: invalid planner response JSON"
 	}
 	content := stripThinkBlocks(parsed.Choices[0].Message.Content)
 	content = strings.ReplaceAll(content, "```json", "")
@@ -983,11 +995,11 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	start := strings.IndexByte(content, '[')
 	end := strings.LastIndexByte(content, ']')
 	if start < 0 || end <= start {
-		return fallback
+		return fallback, "fallback: planner output missing JSON array"
 	}
 	var jobs []JobTask
 	if json.Unmarshal([]byte(content[start:end+1]), &jobs) != nil || len(jobs) == 0 {
-		return fallback
+		return fallback, "fallback: planner JSON array parse failed"
 	}
 	if len(jobs) > 5 {
 		jobs = jobs[:5]
@@ -1007,7 +1019,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		jobs[i].LastError = ""
 		jobs[i].Summary = ""
 	}
-	return jobs
+	return jobs, ""
 }
 
 func fileSHA256(fullPath string) string {
@@ -1017,6 +1029,21 @@ func fileSHA256(fullPath string) string {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+var thinkCodeBlockRe = regexp.MustCompile("(?s)```.*?```")
+
+func stripThinkMarkup(s string) string {
+	cleaned := thinkCodeBlockRe.ReplaceAllString(s, "")
+	lines := strings.Split(cleaned, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		if strings.HasPrefix(strings.TrimSpace(ln), "<") {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	return strings.Join(kept, "\n")
 }
 
 func hasRepeatedSubstring(s string, windowLen, minRepeats int) bool {
