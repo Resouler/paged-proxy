@@ -1487,7 +1487,6 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flushe
 			fn, _ := tcMap["function"].(map[string]interface{})
 			tName, _ := fn["name"].(string)
 			tArgs, _ := fn["arguments"].(string)
-			tcID, _ := tcMap["id"].(string)
 
 			allScan := true
 			for _, rawTC := range cr.Choices[0].Message.ToolCalls {
