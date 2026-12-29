@@ -1,0 +1,17 @@
+<div class="card blk-half">
+  <h2>⚡ 1-Click Agent Auto-Config &amp; VRAM Sizing</h2>
+  <div class="row" style="margin-bottom:10px;">
+    <button onclick="scanAutoConfig()">Scan Local Agents</button>
+    <button class="primary" onclick="applyAutoConfig()">Wire Discovered Agents (.bak Backup)</button>
+  </div>
+  <pre id="autoCfgOut">Click "Scan Local Agents" to check OpenCode, Cline, and Roo Code configs.</pre>
+  <div class="label" style="margin-top:10px;">Recommended VRAM &amp; Proportional Context Sizing</div>
+  <table>
+    <thead><tr><th>GPU VRAM</th><th>Active n_ctx</th><th>Virtual Pool (x16)</th><th>Model Tier</th></tr></thead>
+    <tbody>
+      <tr><td>8 GB (e.g. P104/3060)</td><td>16,384</td><td>262,144</td><td>Bonsai-2.5-27B Q2/Ternary</td></tr>
+      <tr><td>16 GB (e.g. 4060Ti/4080)</td><td>32,768</td><td>524,288</td><td>Qwen3-Coder / DeepSeek 32B</td></tr>
+      <tr><td>24 GB+ (e.g. 3090/4090)</td><td>65,536</td><td>1,048,576+</td><td>Full Precision + Multi-Model</td></tr>
+    </tbody>
+  </table>
+</div>

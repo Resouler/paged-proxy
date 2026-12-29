@@ -1,0 +1,14 @@
+<div class="card blk-half">
+  <h2>🐢 Ask Page — Self-Tuning Config Advisor</h2>
+  <div class="sub" style="margin-bottom:8px;">Ask Page to diagnose a behavior issue and propose a live config patch (falls back to local deterministic rules if offline).</div>
+  <div class="row" style="margin-bottom:8px;">
+    <input id="turtleQuery" type="text" style="flex:1;" placeholder="Ask Page to tune itself (e.g. 'thinking too long on HTML', 'planner timing out', 'stop pruning docker')..." onkeydown="if(event.key==='Enter'){event.preventDefault();askPageSelfTune();}" />
+    <button class="primary" onclick="askPageSelfTune()">Ask Page to Tune</button>
+  </div>
+  <label class="sub" style="margin:0 0 8px 0;display:inline-flex;align-items:center;gap:6px;"><input id="turtleIncludeLastRun" type="checkbox" checked /> Include Last Coder Run</label>
+  <div id="turtlePreview" style="display:none;">
+    <div class="sub" id="turtleSummary" style="color:var(--good);margin-bottom:6px;"></div>
+    <pre id="turtleDiffBox"></pre>
+    <button class="good" onclick="applyPageSelfTune()">✅ Apply Self-Tuning</button>
+  </div>
+</div>

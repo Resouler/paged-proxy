@@ -1017,7 +1017,8 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -1642,6 +1643,7 @@ type coderInspireMsg struct {
 type coderInspireReq struct {
 	Repo           string            `json:"repo"`
 	Model          string            `json:"model"`
+	TargetNode     string            `json:"target_node"`
 	Purpose        string            `json:"purpose"`
 	LastRunSummary string            `json:"last_run_summary"`
 	Messages       []coderInspireMsg `json:"messages"`
@@ -1665,8 +1667,16 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 	if strings.TrimSpace(req.Model) == "" {
 		req.Model = "bonsai"
 	}
+	targetNode := strings.TrimSpace(req.TargetNode)
+	if targetNode == "" {
+		targetNode = "local"
+	}
 	cfg := s.cfgStore.Get()
-	beURL, _, apiKey, _, _ := s.resolveRoute(cfg, req.Model)
+	routeKey := req.Model
+	if targetNode != "local" {
+		routeKey = targetNode
+	}
+	beURL, _, apiKey, _, _ := s.resolveRoute(cfg, routeKey)
 	upstream := beURL + "/v1/chat/completions"
 
 	if err := s.wd.EnsureAwake(r.Context()); err != nil {
@@ -1690,13 +1700,13 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 			sanitized.Security.TOTPSecret = "[CONFIGURED]"
 		}
 		cfgJSON, _ := json.MarshalIndent(sanitized, "", "  ")
-		sysPrompt = "You are Turtle, a self-tuning config advisor for paged_proxy. Diagnose the user's issue and output a concise explanation plus a minimal partial JSON config patch wrapped strictly in <config_patch>{...}</config_patch> tags.\n\nCurrent config JSON:\n" + string(cfgJSON)
+		sysPrompt = "You are Page 🐢, a self-tuning config advisor for paged_proxy. Keep <think> brief (under 150 words) and reply directly. Diagnose the user's issue and output a concise explanation plus a minimal partial JSON config patch wrapped strictly in <config_patch>{...}</config_patch> tags.\n\nCurrent config JSON:\n" + string(cfgJSON)
 		if sSum := strings.TrimSpace(req.LastRunSummary); sSum != "" {
 			sysPrompt += "\n\nLast coder run summary:\n" + sSum
 		}
 	} else {
 		var ctxBuf strings.Builder
-		ctxBuf.WriteString("You are Turtle, a Prompt Architect for an 8GB VRAM surgical coding agent. Help the user craft a clear, concise, high-signal coding task prompt. Always wrap the ready-to-run prompt inside <master_prompt>...</master_prompt> tags.")
+		ctxBuf.WriteString("You are Page 🐢, a Prompt Architect for an 8GB VRAM surgical coding agent. Keep <think> brief (under 150 words) and reply directly. Help the user craft a clear, concise, high-signal coding task prompt. Always wrap the ready-to-run prompt inside <master_prompt>...</master_prompt> tags.")
 		if strings.TrimSpace(req.Repo) != "" {
 			if workDir, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, req.Repo); err == nil {
 				var files []string
@@ -1751,10 +1761,14 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		msgs = append(msgs, map[string]string{"role": role, "content": m.Content})
 	}
 
+	maxTokens := cfg.AgentMode.CoderPlannerMaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 4096
+	}
 	body, _ := json.Marshal(map[string]interface{}{
 		"model":       req.Model,
 		"messages":    msgs,
-		"max_tokens":  2048,
+		"max_tokens":  maxTokens,
 		"temperature": 0.35,
 		"stream":      false,
 	})
@@ -1798,7 +1812,15 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "invalid backend response", http.StatusBadGateway)
 		return
 	}
-	reply := stripThinkBlocks(parsed.Choices[0].Message.Content)
+	rawContent := parsed.Choices[0].Message.Content
+	reply := stripThinkBlocks(rawContent)
+	if strings.TrimSpace(reply) == "" {
+		fallback := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(rawContent, "<think>", ""), "</think>", ""))
+		if fallback == "" {
+			fallback = strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent)
+		}
+		reply = fallback
+	}
 	masterPrompt := ""
 	if m := masterPromptTagRe.FindStringSubmatch(reply); len(m) == 2 {
 		masterPrompt = strings.TrimSpace(m[1])
@@ -1811,5 +1833,6 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		"reply":         reply,
 		"master_prompt": masterPrompt,
 		"config_patch":  configPatch,
+		"target_node":   targetNode,
 	})
 }

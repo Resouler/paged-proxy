@@ -1,0 +1,60 @@
+<div class="card blk-full">
+  <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+    <div>
+      <h2 style="margin:0;">🧱 UI Block Studio — 100% Whole-Block Layout &amp; Hot-Plug</h2>
+      <div class="sub" style="margin-top:2px;">Toggle, reorder, move blocks across tabs, or bake new atomic HTML blocks directly into <code>ui/blocks/</code>.</div>
+    </div>
+    <span id="studioSourceBadge" class="hotplug-badge">Source: embedded</span>
+  </div>
+
+  <div class="row" style="margin-bottom:8px;">
+    <label class="sub" style="margin:0;">Preset:
+      <select id="studioPresetSelect">
+        <option value="default">Full Cockpit</option>
+        <option value="focused_coder">Focused Coder</option>
+        <option value="swarm_ops">Swarm Ops</option>
+      </select>
+    </label>
+    <button onclick="applyStudioPreset()">Apply Preset</button>
+    <button onclick="loadBlockStudio()">Refresh Blocks</button>
+    <button class="primary" onclick="saveBlockLayout()">Save Layout</button>
+    <span id="studioStatusMsg" class="sub" style="margin:0;"></span>
+  </div>
+
+  <div class="studio-grid">
+    <div>
+      <div class="label">Registered Blocks (layout.json)</div>
+      <div id="studioBlocksList" class="studio-list">
+        <div class="sub" style="margin:0;">Loading blocks...</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="label">Bake New Whole Block (ui/blocks/&lt;id&gt;.html)</div>
+      <div class="row" style="margin-bottom:6px;">
+        <input id="bakeBlockId" type="text" placeholder="block-id (e.g. my-widget)" style="flex:1;min-width:140px;" />
+        <input id="bakeBlockTitle" type="text" placeholder="Block Title" style="flex:1;min-width:140px;" />
+      </div>
+      <div class="row" style="margin-bottom:6px;">
+        <select id="bakeBlockZone">
+          <option value="tab">zone: tab</option>
+          <option value="top">zone: top</option>
+          <option value="bottom">zone: bottom</option>
+        </select>
+        <select id="bakeBlockTab">
+          <option value="tab1">tab1 (Live Monitor)</option>
+          <option value="tab2" selected>tab2 (Settings &amp; Tuning)</option>
+          <option value="tab3">tab3 (Profiles &amp; Guide)</option>
+          <option value="tab4">tab4 (Project)</option>
+          <option value="tab5">tab5 (Vault)</option>
+          <option value="tab6">tab6 (8GB Coder)</option>
+        </select>
+        <input id="bakeBlockOrder" type="number" value="90" style="width:76px;" title="Sort order" />
+      </div>
+      <textarea id="bakeBlockHtml" class="studio-editor" spellcheck="false" placeholder='<div class="card blk-half">&#10;  <h2>Custom Block</h2>&#10;  <div class="sub">Self-contained atomic HTML block.</div>&#10;</div>'></textarea>
+      <div class="row" style="margin-top:6px;">
+        <button class="good" onclick="bakeWholeBlock()">🧱 Bake Block to ui/blocks/</button>
+      </div>
+    </div>
+  </div>
+</div>

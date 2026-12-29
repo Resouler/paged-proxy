@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="theme-color" content="#1f6feb" />
+<link rel="manifest" href="/manifest.json" />
+<title>paged_proxy v3.1 — Universal Lego Block Cockpit</title>
+<link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+<canvas id="turtleMatrixCanvas"></canvas>
+<div class="wrap">
+{{TOP_BLOCKS}}
+{{TAB_PANELS}}
+{{BOTTOM_BLOCKS}}
+</div>
+
+<!-- 2-Step Confirmed Undo Modal -->
+<div id="undoModal" class="modal-backdrop">
+  <div class="modal">
+    <h2>Confirm File Edit Undo</h2>
+    <p class="sub" id="undoModalText"></p>
+    <div class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button onclick="closeUndoModal()">Cancel</button>
+      <button class="danger" onclick="confirmUndo()">Confirm &amp; Restore (Saves Redo Backup)</button>
+    </div>
+  </div>
+</div>
+
+<script src="/ui/matrix.js"></script>
+<script src="/ui/app.js"></script>
+</body>
+</html>

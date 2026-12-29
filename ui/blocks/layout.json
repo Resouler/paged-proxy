@@ -1,0 +1,42 @@
+{
+  "active_preset": "default",
+  "tabs": [
+    { "id": "tab1", "label": "1. Live Monitor", "order": 10 },
+    { "id": "tab2", "label": "2. Settings & Tuning", "order": 20 },
+    { "id": "tab3", "label": "3. Profiles, Security & Guide", "order": 30 },
+    { "id": "tab4", "label": "4. Project", "order": 40 },
+    { "id": "tab5", "label": "5. Vault", "order": 50 },
+    { "id": "tab6", "label": "6. 8GB Coder", "order": 60 }
+  ],
+  "blocks": [
+    { "id": "shell-header", "file": "shell-header.html", "title": "Header & Live Telemetry Pills", "zone": "top", "order": 10, "enabled": true },
+    { "id": "shell-quickbar", "file": "shell-quickbar.html", "title": "Sticky Quick-Control Bar", "zone": "top", "order": 20, "enabled": true },
+    { "id": "shell-tabbar", "file": "shell-tabbar.html", "title": "Navigation Tab Bar", "zone": "top", "order": 30, "enabled": true },
+
+    { "id": "monitor-vram", "file": "monitor-vram.html", "title": "Live Actions & Active VRAM Context", "zone": "tab", "tab": "tab1", "order": 10, "enabled": true },
+    { "id": "monitor-paged", "file": "monitor-paged.html", "title": "262K+ Virtual Paged Context", "zone": "tab", "tab": "tab1", "order": 20, "enabled": true },
+    { "id": "monitor-xray", "file": "monitor-xray.html", "title": "Turn X-Ray & Speedometer", "zone": "tab", "tab": "tab1", "order": 30, "enabled": true },
+    { "id": "monitor-savings", "file": "monitor-savings.html", "title": "Lifetime Savings & Hygiene", "zone": "tab", "tab": "tab1", "order": 40, "enabled": true },
+    { "id": "monitor-workspaces", "file": "monitor-workspaces.html", "title": "Multi-Workspace Page 0 Isolation", "zone": "tab", "tab": "tab1", "order": 50, "enabled": true },
+    { "id": "monitor-checkpoints", "file": "monitor-checkpoints.html", "title": "Checkpoints & Pre-Edit Undo Snapshots", "zone": "tab", "tab": "tab1", "order": 60, "enabled": true },
+    { "id": "monitor-kv-table", "file": "monitor-kv-table.html", "title": "Virtual KV Pages", "zone": "tab", "tab": "tab1", "order": 70, "enabled": true },
+
+    { "id": "settings-ask-page", "file": "settings-ask-page.html", "title": "Ask Page — Self-Tuning Config Advisor", "zone": "tab", "tab": "tab2", "order": 10, "enabled": true },
+    { "id": "settings-alerts-ttl", "file": "settings-alerts-ttl.html", "title": "Mobile Push Alerts & Vault TTL", "zone": "tab", "tab": "tab2", "order": 20, "enabled": true },
+    { "id": "ui-block-studio", "file": "ui-block-studio.html", "title": "UI Block Studio & Live Hot-Plug", "zone": "tab", "tab": "tab2", "order": 30, "enabled": true },
+    { "id": "settings-json", "file": "settings-json.html", "title": "Live Single-Source-of-Truth JSON", "zone": "tab", "tab": "tab2", "order": 40, "enabled": true },
+
+    { "id": "profiles-routes", "file": "profiles-routes.html", "title": "Model Profiles & Multi-Model Routes", "zone": "tab", "tab": "tab3", "order": 10, "enabled": true },
+    { "id": "profiles-gguf", "file": "profiles-gguf.html", "title": "GGUF Chat-Template Security Auditor", "zone": "tab", "tab": "tab3", "order": 20, "enabled": true },
+    { "id": "profiles-2fa-guide", "file": "profiles-2fa-guide.html", "title": "Remote TOTP 2FA & Tailscale Guide", "zone": "tab", "tab": "tab3", "order": 30, "enabled": true },
+    { "id": "profiles-autoconfig", "file": "profiles-autoconfig.html", "title": "1-Click Agent Auto-Config & VRAM Sizing", "zone": "tab", "tab": "tab3", "order": 40, "enabled": true },
+
+    { "id": "project-sandbox", "file": "project-sandbox.html", "title": "Git Repo Sandbox", "zone": "tab", "tab": "tab4", "order": 10, "enabled": true },
+
+    { "id": "vault-secrets", "file": "vault-secrets.html", "title": "Timed 2FA-Locked AES-256-GCM Secret Vault", "zone": "tab", "tab": "tab5", "order": 10, "enabled": true },
+
+    { "id": "coder-workbench", "file": "coder-workbench.html", "title": "8GB Native Coder Workbench", "zone": "tab", "tab": "tab6", "order": 10, "enabled": true },
+
+    { "id": "shell-footer", "file": "shell-footer.html", "title": "Footer", "zone": "bottom", "order": 10, "enabled": true }
+  ]
+}

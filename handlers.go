@@ -4,18 +4,22 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +28,9 @@ import (
 
 //go:embed dashboard.html
 var embeddedDashboardHTML string
+
+//go:embed ui/*
+var embeddedUIFS embed.FS
 
 type OracleQuota struct {
 	Date string `json:"date"`
@@ -256,6 +263,8 @@ func (s *ProxyServer) Routes() http.Handler {
 	mux.HandleFunc("/v1/coder/run", s.handleCoderRun)
 	mux.HandleFunc("/v1/coder/stop", s.handleCoderStop)
 	mux.HandleFunc("/v1/coder/inspire", s.handleCoderInspire)
+	mux.HandleFunc("/v1/ui/blocks", s.handleUIBlocks)
+	mux.HandleFunc("/ui/", s.handleUIAsset)
 	mux.HandleFunc("/v1/alerts/test", s.alerts.HandleTestAlert)
 	mux.HandleFunc("/v1/debug-bundle", s.handleDebugBundle)
 	mux.HandleFunc("/nudge", s.handleNudge)
@@ -419,16 +428,467 @@ func (s *ProxyServer) buildStatusMap() map[string]interface{} {
 	}
 }
 
+type UILayoutTab struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Order int    `json:"order"`
+}
+
+type UILayoutBlock struct {
+	ID      string `json:"id"`
+	File    string `json:"file"`
+	Title   string `json:"title"`
+	Zone    string `json:"zone"` // "top", "tab", "bottom"
+	Tab     string `json:"tab,omitempty"`
+	Order   int    `json:"order"`
+	Enabled bool   `json:"enabled"`
+}
+
+type UILayout struct {
+	ActivePreset string          `json:"active_preset"`
+	Tabs         []UILayoutTab   `json:"tabs"`
+	Blocks       []UILayoutBlock `json:"blocks"`
+}
+
+var safeUIBlockIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+func safeUIBlockFile(name string) bool {
+	n := strings.TrimSpace(name)
+	if n == "" || strings.Contains(n, "/") || strings.Contains(n, `\`) || strings.Contains(n, "..") {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(n), ".html")
+}
+
+func (s *ProxyServer) resolveActiveUIFS(w http.ResponseWriter, r *http.Request, cfg ProxyConfig) (fs.FS, string, bool) {
+	wantHotplug := false
+	if q := strings.TrimSpace(r.URL.Query().Get("ui_hotplug")); q == "1" {
+		wantHotplug = true
+		if w != nil {
+			http.SetCookie(w, &http.Cookie{Name: "ui_hotplug", Value: "1", Path: "/", SameSite: http.SameSiteLaxMode})
+		}
+	} else if q == "0" {
+		wantHotplug = false
+		if w != nil {
+			http.SetCookie(w, &http.Cookie{Name: "ui_hotplug", Value: "", Path: "/", MaxAge: -1, SameSite: http.SameSiteLaxMode})
+		}
+	} else if c, err := r.Cookie("ui_hotplug"); err == nil && c.Value == "1" {
+		wantHotplug = true
+	}
+
+	if wantHotplug && strings.TrimSpace(cfg.WorkspacesDir) != "" {
+		repo := strings.TrimSpace(r.URL.Query().Get("ui_repo"))
+		if repo == "" {
+			if c, err := r.Cookie("ui_repo"); err == nil {
+				repo = strings.TrimSpace(c.Value)
+			}
+		}
+		if repo == "" {
+			activeCoder.mu.Lock()
+			repo = strings.TrimSpace(activeCoder.lastRun.Repo)
+			activeCoder.mu.Unlock()
+		}
+		if repo != "" {
+			if workDir, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, repo); err == nil {
+				idx := filepath.Join(workDir, "ui", "index.html")
+				if info, statErr := os.Stat(idx); statErr == nil && !info.IsDir() {
+					return os.DirFS(workDir), filepath.Join(workDir, "ui"), true
+				}
+			}
+		}
+		if entries, err := os.ReadDir(cfg.WorkspacesDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+					continue
+				}
+				workDir := filepath.Join(cfg.WorkspacesDir, e.Name())
+				if info, statErr := os.Stat(filepath.Join(workDir, "ui", "index.html")); statErr == nil && !info.IsDir() {
+					return os.DirFS(workDir), filepath.Join(workDir, "ui"), true
+				}
+			}
+		}
+	}
+	return embeddedUIFS, "", false
+}
+
+func composeModularDashboard(fsys fs.FS) (string, error) {
+	shellBytes, err := fs.ReadFile(fsys, "ui/index.html")
+	if err != nil {
+		return "", err
+	}
+	layoutBytes, err := fs.ReadFile(fsys, "ui/blocks/layout.json")
+	if err != nil {
+		return "", err
+	}
+	var layout UILayout
+	if err := json.Unmarshal(layoutBytes, &layout); err != nil {
+		return "", err
+	}
+
+	tabs := append([]UILayoutTab(nil), layout.Tabs...)
+	sort.SliceStable(tabs, func(i, j int) bool { return tabs[i].Order < tabs[j].Order })
+
+	blocks := append([]UILayoutBlock(nil), layout.Blocks...)
+	sort.SliceStable(blocks, func(i, j int) bool { return blocks[i].Order < blocks[j].Order })
+
+	readBlock := func(b UILayoutBlock) string {
+		if !b.Enabled || !safeUIBlockFile(b.File) {
+			return ""
+		}
+		data, rErr := fs.ReadFile(fsys, "ui/blocks/"+b.File)
+		if rErr != nil {
+			return ""
+		}
+		return string(data)
+	}
+
+	var topBuf, bottomBuf, tabBtnsBuf, tabPanelsBuf strings.Builder
+	for _, b := range blocks {
+		if b.Zone == "top" {
+			if chunk := readBlock(b); chunk != "" {
+				topBuf.WriteString(chunk)
+				topBuf.WriteByte('\n')
+			}
+		} else if b.Zone == "bottom" {
+			if chunk := readBlock(b); chunk != "" {
+				bottomBuf.WriteString(chunk)
+				bottomBuf.WriteByte('\n')
+			}
+		}
+	}
+
+	for i, t := range tabs {
+		activeCls := ""
+		if i == 0 {
+			activeCls = " active"
+		}
+		escID := html.EscapeString(t.ID)
+		escLabel := html.EscapeString(t.Label)
+		fmt.Fprintf(&tabBtnsBuf, `<button class="tab-btn%s" data-tab="%s" onclick="switchTab('%s')">%s</button>`+"\n", activeCls, escID, escID, escLabel)
+		fmt.Fprintf(&tabPanelsBuf, `<div id="%s" class="tab-panel%s">`+"\n", escID, activeCls)
+		for _, b := range blocks {
+			if b.Zone == "tab" && b.Tab == t.ID {
+				if chunk := readBlock(b); chunk != "" {
+					tabPanelsBuf.WriteString(chunk)
+					tabPanelsBuf.WriteByte('\n')
+				}
+			}
+		}
+		tabPanelsBuf.WriteString("</div>\n")
+	}
+
+	out := string(shellBytes)
+	out = strings.ReplaceAll(out, "{{TOP_BLOCKS}}", topBuf.String())
+	out = strings.ReplaceAll(out, "{{TAB_PANELS}}", tabPanelsBuf.String())
+	out = strings.ReplaceAll(out, "{{BOTTOM_BLOCKS}}", bottomBuf.String())
+	out = strings.ReplaceAll(out, "{{TAB_BUTTONS}}", tabBtnsBuf.String())
+	return out, nil
+}
+
+func (s *ProxyServer) handleUIAsset(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	fsys, _, isHotplug := s.resolveActiveUIFS(nil, r, cfg)
+	rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if !strings.HasPrefix(rel, "ui/") || strings.Contains(rel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(fsys, rel)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case ".js":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	case ".json":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	case ".html":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	case ".svg":
+		w.Header().Set("Content-Type", "image/svg+xml")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	if isHotplug {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-UI-Source", "workspace-hotplug")
+	} else {
+		w.Header().Set("X-UI-Source", "embedded")
+	}
+	_, _ = w.Write(data)
+}
+
+func (s *ProxyServer) handleUIBlocks(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	fsys, hotplugDir, isHotplug := s.resolveActiveUIFS(nil, r, cfg)
+	source := "embedded"
+	if isHotplug {
+		source = "workspace-hotplug"
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-UI-Source", source)
+	}
+
+	if r.Method == http.MethodGet {
+		layoutBytes, err := fs.ReadFile(fsys, "ui/blocks/layout.json")
+		if err != nil {
+			http.Error(w, "layout.json not found: "+err.Error(), http.StatusNotFound)
+			return
+		}
+		var layout UILayout
+		if err := json.Unmarshal(layoutBytes, &layout); err != nil {
+			http.Error(w, "invalid layout.json: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		files := make(map[string]string)
+		if entries, err := fs.ReadDir(fsys, "ui/blocks"); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !safeUIBlockFile(e.Name()) {
+					continue
+				}
+				if b, rErr := fs.ReadFile(fsys, "ui/blocks/"+e.Name()); rErr == nil {
+					files[e.Name()] = string(b)
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"source":      source,
+			"hotplug_dir": hotplugDir,
+			"layout":      layout,
+			"files":       files,
+		})
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Action     string    `json:"action"`
+		Layout     *UILayout `json:"layout"`
+		ID         string    `json:"id"`
+		File       string    `json:"file"`
+		Title      string    `json:"title"`
+		Zone       string    `json:"zone"`
+		Tab        string    `json:"tab"`
+		Order      int       `json:"order"`
+		Enabled    *bool     `json:"enabled"`
+		HTML       string    `json:"html"`
+		DeleteFile bool      `json:"delete_file"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
+		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	blocksDir := filepath.Join("ui", "blocks")
+	if isHotplug && hotplugDir != "" {
+		blocksDir = filepath.Join(hotplugDir, "blocks")
+	}
+	if err := os.MkdirAll(blocksDir, 0755); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	layoutPath := filepath.Join(blocksDir, "layout.json")
+
+	loadCurLayout := func() (UILayout, error) {
+		var layout UILayout
+		raw, err := os.ReadFile(layoutPath)
+		if err != nil {
+			raw, err = fs.ReadFile(fsys, "ui/blocks/layout.json")
+			if err != nil {
+				return layout, err
+			}
+		}
+		if err := json.Unmarshal(raw, &layout); err != nil {
+			return layout, err
+		}
+		return layout, nil
+	}
+	saveLayoutFile := func(layout UILayout) error {
+		out, err := json.MarshalIndent(layout, "", "  ")
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(layoutPath, append(out, '\n'), 0644)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "save_layout":
+		if req.Layout == nil {
+			http.Error(w, "layout object required", http.StatusBadRequest)
+			return
+		}
+		for _, b := range req.Layout.Blocks {
+			if !safeUIBlockFile(b.File) {
+				http.Error(w, "invalid block file name: "+b.File, http.StatusBadRequest)
+				return
+			}
+		}
+		if err := saveLayoutFile(*req.Layout); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":               true,
+			"action":           "save_layout",
+			"source":           source,
+			"restart_required": !isHotplug,
+			"layout":           req.Layout,
+		})
+		return
+
+	case "bake_block":
+		id := strings.TrimSpace(req.ID)
+		if !safeUIBlockIDRe.MatchString(id) {
+			http.Error(w, "invalid block id", http.StatusBadRequest)
+			return
+		}
+		content := strings.TrimSpace(req.HTML)
+		if content == "" {
+			http.Error(w, "html required", http.StatusBadRequest)
+			return
+		}
+		if len(htmlScriptOpenRe.FindAllStringIndex(content, -1)) != len(htmlScriptCloseRe.FindAllStringIndex(content, -1)) {
+			http.Error(w, "unbalanced <script> tags in block html", http.StatusBadRequest)
+			return
+		}
+		zone := strings.ToLower(strings.TrimSpace(req.Zone))
+		if zone == "" {
+			zone = "tab"
+		}
+		if zone != "top" && zone != "tab" && zone != "bottom" {
+			http.Error(w, "zone must be top, tab, or bottom", http.StatusBadRequest)
+			return
+		}
+		tab := strings.TrimSpace(req.Tab)
+		if zone == "tab" && tab == "" {
+			tab = "tab2"
+		}
+		enabled := true
+		if req.Enabled != nil {
+			enabled = *req.Enabled
+		}
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			title = id
+		}
+		fileName := id + ".html"
+		if err := os.WriteFile(filepath.Join(blocksDir, fileName), []byte(content+"\n"), 0644); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		layout, err := loadCurLayout()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		order := req.Order
+		if order == 0 {
+			order = 99
+		}
+		blk := UILayoutBlock{
+			ID:      id,
+			File:    fileName,
+			Title:   title,
+			Zone:    zone,
+			Tab:     tab,
+			Order:   order,
+			Enabled: enabled,
+		}
+		updated := false
+		for i := range layout.Blocks {
+			if layout.Blocks[i].ID == id {
+				layout.Blocks[i] = blk
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			layout.Blocks = append(layout.Blocks, blk)
+		}
+		if err := saveLayoutFile(layout); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":               true,
+			"action":           "bake_block",
+			"source":           source,
+			"restart_required": !isHotplug,
+			"file":             fileName,
+			"block":            blk,
+			"layout":           layout,
+		})
+		return
+
+	case "remove_block":
+		id := strings.TrimSpace(req.ID)
+		layout, err := loadCurLayout()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		removedFile := strings.TrimSpace(req.File)
+		kept := make([]UILayoutBlock, 0, len(layout.Blocks))
+		for _, b := range layout.Blocks {
+			if (id != "" && b.ID == id) || (id == "" && removedFile != "" && b.File == removedFile) {
+				if removedFile == "" {
+					removedFile = b.File
+				}
+				continue
+			}
+			kept = append(kept, b)
+		}
+		layout.Blocks = kept
+		if err := saveLayoutFile(layout); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if req.DeleteFile && safeUIBlockFile(removedFile) {
+			_ = os.Remove(filepath.Join(blocksDir, removedFile))
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":               true,
+			"action":           "remove_block",
+			"source":           source,
+			"restart_required": !isHotplug,
+			"removed_id":       id,
+			"removed_file":     removedFile,
+			"layout":           layout,
+		})
+		return
+	}
+
+	http.Error(w, "unknown action: "+req.Action, http.StatusBadRequest)
+}
+
 func (s *ProxyServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
-	html := embeddedDashboardHTML
+	fsys, _, isHotplug := s.resolveActiveUIFS(w, r, cfg)
+	if isHotplug {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-UI-Source", "workspace-hotplug")
+	} else {
+		w.Header().Set("X-UI-Source", "embedded")
+	}
+	if composed, err := composeModularDashboard(fsys); err == nil && composed != "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, composed)
+		return
+	}
+	page := embeddedDashboardHTML
 	if strings.TrimSpace(cfg.DashboardFile) != "" {
 		if disk, err := os.ReadFile(cfg.DashboardFile); err == nil {
-			html = string(disk)
+			page = string(disk)
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, html)
+	_, _ = io.WriteString(w, page)
 }
 
 func (s *ProxyServer) handleManifest(w http.ResponseWriter, r *http.Request) {

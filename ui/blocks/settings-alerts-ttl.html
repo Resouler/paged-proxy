@@ -1,0 +1,30 @@
+<div class="card blk-half">
+  <h2>📱 Mobile Push Alerts &amp; Vault TTL</h2>
+  <div class="row" style="margin-bottom:8px;">
+    <label class="sub" style="margin:0;">Provider:
+      <select id="alertProvider">
+        <option value="ntfy">ntfy.sh</option>
+        <option value="discord">Discord Webhook</option>
+        <option value="telegram">Telegram Bot</option>
+      </select>
+    </label>
+    <label class="sub" style="margin:0;"><input id="alertEnabled" type="checkbox" /> Enabled</label>
+  </div>
+  <div class="row" style="margin-bottom:8px;">
+    <input id="alertURL" type="text" style="flex:1;" placeholder="Webhook URL (e.g. https://ntfy.sh)" />
+    <input id="alertTopic" type="text" style="width:180px;" placeholder="Topic / Chat ID" />
+  </div>
+  <div class="row" style="margin-bottom:8px;">
+    <label class="sub" style="margin:0;flex:1;display:flex;gap:6px;align-items:center;">Workspaces Dir:
+      <input id="cfgWorkspacesDir" type="text" style="flex:1;" placeholder="workspaces" />
+    </label>
+  </div>
+  <div class="row" style="margin-bottom:10px;">
+    <label class="sub" style="margin:0;">Vault Unlock TTL (min, &gt;=5 floor):
+      <input id="vaultTTLInput" type="number" min="5" style="width:80px;" value="60" />
+    </label>
+    <button onclick="applyQuickTuning()">Apply Alert &amp; TTL Settings</button>
+    <button class="primary" onclick="sendTestAlert()">Send Test Alert</button>
+  </div>
+  <div class="sub" id="alertResult"></div>
+</div>

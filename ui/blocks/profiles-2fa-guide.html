@@ -1,0 +1,25 @@
+<div class="card blk-half">
+  <h2>🔐 Remote TOTP 2FA &amp; 3-Minute Tailscale Guide</h2>
+  <div class="row" style="margin-bottom:10px;">
+    <button class="primary" onclick="setup2FA(false)">Generate / View 2FA QR</button>
+    <button onclick="setup2FA(true)">Rotate 2FA Secret</button>
+    <span id="twofaState" class="pill">2FA: disabled</span>
+  </div>
+  <div class="row" style="align-items:flex-start;">
+    <div id="qrBox" style="background:#fff;padding:6px;border-radius:6px;display:none;"></div>
+    <div style="flex:1;min-width:200px;">
+      <div class="sub">Manual Secret: <code id="totpSecretText">-</code></div>
+      <div class="row" style="margin-top:8px;">
+        <input id="totpVerifyCode" type="text" maxlength="6" placeholder="6-digit code" style="width:130px;" />
+        <button class="good" onclick="verifyAndEnable2FA()">Verify &amp; Enable Remote Gate</button>
+      </div>
+      <div class="sub" style="margin-top:10px;">
+        <strong>3-Minute Tailscale + Authenticator Setup:</strong><br/>
+        1. Install Tailscale on your GPU rig and phone.<br/>
+        2. Scan the QR code above in Google Authenticator / Authy.<br/>
+        3. Verify one 6-digit code to enable the non-localhost lock screen.<br/>
+        4. Open <code>http://&lt;rig-tailscale-ip&gt;:8080</code> on your phone and tap "Add to Home Screen".
+      </div>
+    </div>
+  </div>
+</div>

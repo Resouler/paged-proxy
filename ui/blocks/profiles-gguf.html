@@ -1,0 +1,13 @@
+<div class="card blk-half">
+  <h2>🛡️ GGUF Chat-Template Security Auditor</h2>
+  <div class="row" style="margin-bottom:10px;">
+    <button class="primary" onclick="inspectTemplate()">Scan Active Backend Template</button>
+    <span id="tplBadge" class="badge gray">Not scanned</span>
+    <span id="tplDialect" class="sub" style="margin:0;"></span>
+  </div>
+  <ul id="tplWarnings" style="font-size:12px;color:var(--warn);margin:6px 0;padding-left:18px;"></ul>
+  <details>
+    <summary style="cursor:pointer;font-size:12px;color:var(--muted);">Raw Jinja2 chat_template viewer</summary>
+    <pre id="tplRaw">Click "Scan Active Backend Template" to fetch /props or /v1/models.</pre>
+  </details>
+</div>

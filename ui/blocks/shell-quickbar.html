@@ -1,0 +1,8 @@
+<div class="quickbar">
+  <button class="danger" id="sleepBtn" onclick="sleeping ? wakeGPU() : sleepGPU()">Sleep GPU</button>
+  <button class="danger" onclick="abortGeneration()">Abort Active Generation</button>
+  <button onclick="prebakeWorkspace()">Pre-bake Workspace</button>
+  <button class="primary" onclick="jumpAskPage()">Ask Page 🐢</button>
+  <button id="hotplugToggleBtn" class="hotplug-badge" onclick="toggleUiHotPlug()" title="Toggle live workspace UI hot-plugging (ui_hotplug=1 cookie)">🔌 Hot-Plug UI: OFF</button>
+  <span id="toast" style="font-size:12px;color:var(--warn);align-self:center;flex:1 1 180px;"></span>
+</div>

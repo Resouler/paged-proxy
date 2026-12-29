@@ -1,0 +1,14 @@
+<div class="row blk-full">
+  <button class="primary" onclick="triggerNudge()">[L] Nudge &lt;think&gt; Loop</button>
+  <button onclick="saveCheckpoint()">Save Checkpoint</button>
+  <button onclick="rewindLatest()">Rewind Checkpoint (0.24s)</button>
+  <button onclick="prebake()">Pre-bake Workspace</button>
+  <button onclick="requestUndoModal()">Undo Last File Edit</button>
+  <button onclick="window.location='/v1/debug-bundle'">Download Debug Bundle (.zip)</button>
+</div>
+<div class="card blk-quarter">
+  <div class="label">Active VRAM Context Window</div>
+  <div class="val" id="attVal">0 / 16384 tok (0%)</div>
+  <div class="bar-bg"><div id="attBar" class="bar-fill" style="width:0%"></div></div>
+  <div class="sub" id="attSub">Page 0: 0 tok | Sinks: 0c | Window: 0c</div>
+</div>
