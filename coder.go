@@ -995,14 +995,59 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	content := stripThinkBlocks(parsed.Choices[0].Message.Content)
 	content = strings.ReplaceAll(content, "```json", "")
 	content = strings.ReplaceAll(content, "```", "")
-	start := strings.IndexByte(content, '[')
-	end := strings.LastIndexByte(content, ']')
-	if start < 0 || end <= start {
-		return fallback, "fallback: planner output missing JSON array"
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "{") {
+		var wrapper map[string]json.RawMessage
+		if json.Unmarshal([]byte(trimmed), &wrapper) == nil {
+			for _, k := range []string{"tasks", "jobs", "subtasks", "steps"} {
+				if rawArr, ok := wrapper[k]; ok {
+					trimmed = string(rawArr)
+					break
+				}
+			}
+		}
 	}
-	var jobs []JobTask
-	if json.Unmarshal([]byte(content[start:end+1]), &jobs) != nil || len(jobs) == 0 {
-		return fallback, "fallback: planner JSON array parse failed"
+	start := strings.IndexByte(trimmed, '[')
+	if start < 0 {
+		return fallback, fmt.Sprintf("fallback: planner output missing JSON array (%s)", truncateRunes(trimmed, 80))
+	}
+	var rawItems []struct {
+		ID           string          `json:"id"`
+		Title        string          `json:"title"`
+		TargetFile   string          `json:"target_file"`
+		LineHint     string          `json:"line_hint"`
+		Instructions string          `json:"instructions"`
+		MustContain  json.RawMessage `json:"must_contain"`
+		RequireEdit  *bool           `json:"require_edit"`
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed[start:]))
+	if err := dec.Decode(&rawItems); err != nil || len(rawItems) == 0 {
+		return fallback, fmt.Sprintf("fallback: planner JSON parse failed (%v | %s)", err, truncateRunes(trimmed[start:], 80))
+	}
+	jobs := make([]JobTask, 0, len(rawItems))
+	for _, it := range rawItems {
+		reqEdit := true
+		if it.RequireEdit != nil {
+			reqEdit = *it.RequireEdit
+		}
+		var mc []string
+		if len(it.MustContain) > 0 && string(it.MustContain) != "null" {
+			if json.Unmarshal(it.MustContain, &mc) != nil {
+				var single string
+				if json.Unmarshal(it.MustContain, &single) == nil && strings.TrimSpace(single) != "" {
+					mc = []string{single}
+				}
+			}
+		}
+		jobs = append(jobs, JobTask{
+			ID:           it.ID,
+			Title:        it.Title,
+			TargetFile:   it.TargetFile,
+			LineHint:     it.LineHint,
+			Instructions: it.Instructions,
+			MustContain:  mc,
+			RequireEdit:  reqEdit,
+		})
 	}
 	if len(jobs) > 5 {
 		jobs = jobs[:5]
