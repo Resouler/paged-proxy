@@ -54,6 +54,8 @@
   .badge.green { background:rgba(63,185,80,.15); color:var(--good); border:1px solid var(--good); }
   .badge.amber { background:rgba(210,153,34,.15); color:var(--warn); border:1px solid var(--warn); }
   .badge.gray { background:rgba(139,148,158,.15); color:var(--muted); border:1px solid var(--border); }
+.badge.--ok { background:rgba(63,185,80,.15); color:var(--good); border:1px solid var(--good); }
+.badge.--bad { background:rgba(248,81,73,.15); color:var(--bad); border:1px solid var(--bad); }
   .modal-backdrop { display:none; position:fixed; inset:0; background:rgba(0,0,0,.72); z-index:50; align-items:center; justify-content:center; padding:16px; }
   .modal-backdrop.open { display:flex; }
   .modal { background:var(--card); border:1px solid var(--border); border-radius:10px; max-width:460px; width:100%; padding:18px; }
@@ -90,8 +92,9 @@
     <button class="tab-btn active" data-tab="tab1" onclick="switchTab('tab1')">1. Live Monitor</button>
     <button class="tab-btn" data-tab="tab2" onclick="switchTab('tab2')">2. Settings &amp; Tuning</button>
     <button class="tab-btn" data-tab="tab3" onclick="switchTab('tab3')">3. Profiles, Security &amp; Guide</button>
-    <button class="tab-btn" data-tab="tab4" onclick="switchTab('tab4')">4. Projects &amp; Vault</button>
-	<button class="tab-btn" data-tab="tab5" onclick="switchTab('tab5')">5. 8GB Coder</button>
+    <button class="tab-btn" data-tab="tab4" onclick="switchTab('tab4')">4. Project</button>
+    <button class="tab-btn" data-tab="tab5" onclick="switchTab('tab5')">5. Vault</button>
+    <button class="tab-btn" data-tab="tab6" onclick="switchTab('tab6')">6. 8GB Coder</button>
   </div>
 
   <!-- TAB 1: LIVE MONITOR -->
@@ -319,10 +322,22 @@
           <button class="good" onclick="commitAndPush(false)">Commit Locally</button>
           <button class="primary" onclick="commitAndPush(true)">Commit &amp; Push</button>
         </div>
-        <div class="sub" id="repoStatusSub">Active Branch: -</div>
-        <pre id="repoDiffOut">Import or select a repository to inspect status, diff, and secret scan findings.</pre>
+        <div class="row" style="margin-bottom:8px;align-items:center;">
+          <span id="repoBranchBadge" class="badge">-</span>
+          <code id="repoPathText">-</code>
+          <button onclick="navigator.clipboard.writeText(document.getElementById('repoPathText').textContent)">Copy Path</button>
+        </div>
+        <div id="repoSummaryPanel">
+          <div class="row" style="margin-bottom:8px;align-items:center;">
+            <span class="badge gray" id="repoChangedFilesBadge">0 files changed</span>
+            <span class="badge --ok" id="repoSecretsBadge">0 secrets</span>
+          </div>
+          <pre id="repoPrettyDiff"></pre>
+          <button onclick="toggleRawDiff()">Toggle Raw JSON</button>
+        </div>
+        <pre id="repoDiffOut" style="display:none;">Import or select a repository to inspect status, diff, and secret scan findings.</pre>
       </div>
-
+      </div></div><div id="tab5" class="tab-panel"><div class="grid-2">
       <div class="card">
         <h2>🔒 Timed 2FA-Locked AES-256-GCM Secret Vault</h2>
         <div class="sub" id="vaultStatusSub" style="margin-bottom:8px;">Status: checking...</div>
@@ -345,7 +360,7 @@
   </div>
 
   <!-- TAB 5: 8GB CODER (LEAN 4-TOOL AGENT WITH LIVE VISUAL FEED) -->
-  <div id="tab5" class="tab-panel">
+  <div id="tab6" class="tab-panel">
     <div class="card" style="margin-bottom:12px;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
         <div>
@@ -595,11 +610,6 @@
         lines.push(`### Tool Done: \`${ev.tool || ''}\` (${ev.ok ? 'OK' : 'FAILED'}, Step ${ev.step || '?'})`, '', ev.summary || '');
         if (ev.diff) lines.push('', '```diff', ev.diff, '```');
         lines.push('');
-      } else if (ev.type === 'job_plan') {
-        lines.push(`- **[${ev.ts}] Job Plan:** ${(ev.jobs || []).length} tasks${ev.note ? ` (${ev.note})` : ''}`);
-      } else if (ev.type === 'job_update' && ev.job) {
-        const j = ev.job;
-        lines.push(`- **[${ev.ts}] Job Update:** ${j.id} -> ${String(j.status || '').toUpperCase()}${j.last_error ? ` (${j.last_error})` : (j.summary ? ` (${j.summary})` : '')}`);
       } else if (ev.type === 'error') lines.push('### Error', '', ev.message || '', '');
       else if (ev.type === 'done') lines.push(`- **[${ev.ts}] Done:** ${ev.reason || 'done'}${ev.steps != null ? ` (${ev.steps} steps)` : ''}`);
       else lines.push(`- **[${ev.ts}] ${ev.type}:** ${JSON.stringify(ev)}`);
@@ -685,18 +695,7 @@
   function handleCoderEvent(ev) {
     coderTraceEvents.push({ ts: new Date().toISOString(), ...ev });
     const pill = $('coderStatusPill');
-    if (ev.type === 'job_plan') {
-      coderJobs = Array.isArray(ev.jobs) ? ev.jobs : [];
-      renderJobQueue(coderJobs, 'coderJobSlider');
-    } else if (ev.type === 'job_update' && ev.job) {
-      const idx = coderJobs.findIndex(j => j.id === ev.job.id);
-      if (idx >= 0) coderJobs[idx] = ev.job;
-      else coderJobs.push(ev.job);
-      if (ev.job.status === 'running' || ev.job.status === 'retrying' || ev.job.status === 'failed') {
-        coderSelectedJobId = ev.job.id;
-      }
-      renderJobQueue(coderJobs, 'coderJobSlider');
-    } else if (ev.type === 'status') {
+    if (ev.type === 'status') {
       pill.textContent = '● ' + (ev.phase || 'Working');
       pill.style.color = 'var(--good)';
       coderCurThinkEl = null;
@@ -921,57 +920,7 @@ async function loadConfig() {
   if ($('cfgWorkspacesDir')) {
     $('cfgWorkspacesDir').value = currentCfg.workspaces_dir || 'workspaces';
   }
-  populateCoderTuning(currentCfg);
   renderProfilesAndRoutes(currentCfg);
-}
-
-const DEFAULT_CODER_WORKER_STYLE = 'Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.\nDo NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly.';
-const DEFAULT_CODER_PLANNER_STYLE = 'Decompose into 3–4 small, single-block subtasks of <=80 lines each.';
-const DEFAULT_CODER_RETRY_TEMPLATE = 'Previous attempt failed ({{error}}). Read ONLY the target line range ({{line_hint}}) with read_lines, then immediately apply the edit using replace_lines or patch_file.';
-
-function populateCoderTuning(cfg) {
-  const am = (cfg && cfg.agent_mode) || {};
-  if ($('coderThinkCharLimit')) $('coderThinkCharLimit').value = am.coder_think_char_limit ?? 8500;
-  if ($('coderStepsPerJob')) $('coderStepsPerJob').value = am.coder_steps_per_job ?? 10;
-  if ($('coderMaxAttempts')) $('coderMaxAttempts').value = am.coder_max_attempts ?? 2;
-  if ($('coderRepPenalty')) $('coderRepPenalty').value = am.coder_repetition_penalty ?? 1.12;
-  if ($('coderPresPenalty')) $('coderPresPenalty').value = am.coder_presence_penalty ?? 0.4;
-  if ($('coderPlannerMaxTokens')) $('coderPlannerMaxTokens').value = am.coder_planner_max_tokens ?? 2048;
-  if ($('coderLoopChars')) $('coderLoopChars').value = am.coder_loop_chars ?? 120;
-  if ($('coderLoopRepeats')) $('coderLoopRepeats').value = am.coder_loop_repeats ?? 4;
-  if ($('coderEnablePlanner')) $('coderEnablePlanner').checked = am.coder_enable_planner !== false;
-  if ($('coderEnableRunCmd')) $('coderEnableRunCmd').checked = !!am.coder_enable_run_cmd;
-  if ($('coderWorkerStyle')) $('coderWorkerStyle').value = am.coder_worker_style || DEFAULT_CODER_WORKER_STYLE;
-  if ($('coderPlannerStyle')) $('coderPlannerStyle').value = am.coder_planner_style || DEFAULT_CODER_PLANNER_STYLE;
-  if ($('coderRetryTemplate')) $('coderRetryTemplate').value = am.coder_retry_template || DEFAULT_CODER_RETRY_TEMPLATE;
-}
-
-function resetCoderTier2Templates() {
-  if ($('coderWorkerStyle')) $('coderWorkerStyle').value = DEFAULT_CODER_WORKER_STYLE;
-  if ($('coderPlannerStyle')) $('coderPlannerStyle').value = DEFAULT_CODER_PLANNER_STYLE;
-  if ($('coderRetryTemplate')) $('coderRetryTemplate').value = DEFAULT_CODER_RETRY_TEMPLATE;
-  if ($('coderTuningMsg')) $('coderTuningMsg').textContent = 'Defaults restored (click Save Coder Tuning to persist).';
-}
-
-async function saveCoderTuning() {
-  if (!currentCfg) await loadConfig();
-  currentCfg.agent_mode = currentCfg.agent_mode || {};
-  currentCfg.agent_mode.coder_think_char_limit = Math.max(0, parseInt($('coderThinkCharLimit').value || '0', 10));
-  currentCfg.agent_mode.coder_steps_per_job = Math.max(1, parseInt($('coderStepsPerJob').value || '10', 10));
-  currentCfg.agent_mode.coder_max_attempts = Math.max(1, parseInt($('coderMaxAttempts').value || '2', 10));
-  currentCfg.agent_mode.coder_repetition_penalty = Math.max(0.5, parseFloat($('coderRepPenalty').value || '1.12'));
-  currentCfg.agent_mode.coder_presence_penalty = Math.max(0, parseFloat($('coderPresPenalty').value || '0.4'));
-  currentCfg.agent_mode.coder_planner_max_tokens = Math.max(256, parseInt($('coderPlannerMaxTokens').value || '2048', 10));
-  currentCfg.agent_mode.coder_loop_chars = Math.max(0, parseInt($('coderLoopChars').value || '120', 10));
-  currentCfg.agent_mode.coder_loop_repeats = Math.max(2, parseInt($('coderLoopRepeats').value || '4', 10));
-  currentCfg.agent_mode.coder_enable_planner = !!$('coderEnablePlanner').checked;
-  currentCfg.agent_mode.coder_enable_run_cmd = !!$('coderEnableRunCmd').checked;
-  currentCfg.agent_mode.coder_worker_style = $('coderWorkerStyle').value.trim() || DEFAULT_CODER_WORKER_STYLE;
-  currentCfg.agent_mode.coder_planner_style = $('coderPlannerStyle').value.trim() || DEFAULT_CODER_PLANNER_STYLE;
-  currentCfg.agent_mode.coder_retry_template = $('coderRetryTemplate').value.trim() || DEFAULT_CODER_RETRY_TEMPLATE;
-  $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
-  await saveConfig();
-  if ($('coderTuningMsg')) $('coderTuningMsg').textContent = 'Coder tuning saved to paged_proxy.json.';
 }
 
 function renderProfilesAndRoutes(cfg) {
