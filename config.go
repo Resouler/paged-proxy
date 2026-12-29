@@ -11,6 +11,12 @@ import (
 )
 
 const HardcodedMinVaultTTLMinutes = 5
+const (
+	defaultCoderWorkerStyle   = "Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.\nDo NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly."
+	defaultCoderPlannerStyle  = "Decompose into 3–4 small, single-block subtasks of <=80 lines each."
+	defaultCoderRetryTemplate = "Previous attempt failed ({{error}}). Read ONLY the target line range ({{line_hint}}) with read_lines, then immediately apply the edit using replace_lines or patch_file."
+)
+
 
 type ModelProfile struct {
 	ModelMatchRegex     string   `json:"model_match_regex"`
@@ -63,6 +69,16 @@ type AgentModeConfig struct {
 	VerifyCmd               string `json:"verify_cmd"`
 	MaxSelfHealRetries      int    `json:"max_self_heal_retries"`
 	CoderMaxSteps 			int    `json:"coder_max_steps"`
+	CoderThinkCharLimit     int     `json:"coder_think_char_limit"`
+	CoderStepsPerJob        int     `json:"coder_steps_per_job"`
+	CoderMaxAttempts        int     `json:"coder_max_attempts"`
+	CoderRepetitionPenalty  float64 `json:"coder_repetition_penalty"`
+	CoderPresencePenalty    float64 `json:"coder_presence_penalty"`
+	CoderEnablePlanner      bool    `json:"coder_enable_planner"`
+	CoderEnableRunCmd       bool    `json:"coder_enable_run_cmd"`
+	CoderWorkerStyle        string  `json:"coder_worker_style"`
+	CoderPlannerStyle       string  `json:"coder_planner_style"`
+	CoderRetryTemplate      string  `json:"coder_retry_template"`
 }
 
 type OracleConfig struct {
@@ -284,6 +300,16 @@ func defaultConfig() ProxyConfig {
 			VerifyCmd:               "",
 			MaxSelfHealRetries:      2,
 			CoderMaxSteps: 60,
+			CoderThinkCharLimit:     8500,
+			CoderStepsPerJob:        10,
+			CoderMaxAttempts:        2,
+			CoderRepetitionPenalty:  1.12,
+			CoderPresencePenalty:    0.4,
+			CoderEnablePlanner:      true,
+			CoderEnableRunCmd:       false,
+			CoderWorkerStyle:        defaultCoderWorkerStyle,
+			CoderPlannerStyle:       defaultCoderPlannerStyle,
+			CoderRetryTemplate:      defaultCoderRetryTemplate,
 
 		},
 		SimulacrumOracle: OracleConfig{
@@ -487,6 +513,30 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 	}
 	if cfg.AgentMode.CoderMaxSteps < 0 {
 		cfg.AgentMode.CoderMaxSteps = 0
+	}
+		if cfg.AgentMode.CoderThinkCharLimit < 0 {
+		cfg.AgentMode.CoderThinkCharLimit = def.AgentMode.CoderThinkCharLimit
+	}
+	if cfg.AgentMode.CoderStepsPerJob <= 0 {
+		cfg.AgentMode.CoderStepsPerJob = def.AgentMode.CoderStepsPerJob
+	}
+	if cfg.AgentMode.CoderMaxAttempts <= 0 {
+		cfg.AgentMode.CoderMaxAttempts = def.AgentMode.CoderMaxAttempts
+	}
+	if cfg.AgentMode.CoderRepetitionPenalty <= 0 {
+		cfg.AgentMode.CoderRepetitionPenalty = def.AgentMode.CoderRepetitionPenalty
+	}
+	if cfg.AgentMode.CoderPresencePenalty < 0 {
+		cfg.AgentMode.CoderPresencePenalty = def.AgentMode.CoderPresencePenalty
+	}
+	if strings.TrimSpace(cfg.AgentMode.CoderWorkerStyle) == "" {
+		cfg.AgentMode.CoderWorkerStyle = def.AgentMode.CoderWorkerStyle
+	}
+	if strings.TrimSpace(cfg.AgentMode.CoderPlannerStyle) == "" {
+		cfg.AgentMode.CoderPlannerStyle = def.AgentMode.CoderPlannerStyle
+	}
+	if strings.TrimSpace(cfg.AgentMode.CoderRetryTemplate) == "" {
+		cfg.AgentMode.CoderRetryTemplate = def.AgentMode.CoderRetryTemplate
 	}
 	if cfg.V3Part2.HotRAMPages <= 0 {
 		cfg.V3Part2.HotRAMPages = def.V3Part2.HotRAMPages

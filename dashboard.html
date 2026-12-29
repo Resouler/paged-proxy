@@ -370,6 +370,45 @@
       <textarea id="coderPromptInput" rows="4" style="width:100%;font-family:inherit;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
     </div>
 
+    <details id="coderUnderHood" class="card" style="margin-bottom:12px;padding:10px 12px;">
+      <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--muted);">⚙️ Under the Hood — 2-Tier Coder Prompt &amp; Engine Tuning</summary>
+      <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
+        <div class="row">
+          <label class="sub" style="margin:0;">Think Char Limit (0=off): <input id="coderThinkCharLimit" type="number" min="0" style="width:85px;" /></label>
+          <label class="sub" style="margin:0;">Steps / Job: <input id="coderStepsPerJob" type="number" min="1" style="width:65px;" /></label>
+          <label class="sub" style="margin:0;">Max Attempts: <input id="coderMaxAttempts" type="number" min="1" style="width:65px;" /></label>
+          <label class="sub" style="margin:0;">Repetition Penalty: <input id="coderRepPenalty" type="number" step="0.01" min="0.5" style="width:75px;" /></label>
+          <label class="sub" style="margin:0;">Presence Penalty: <input id="coderPresPenalty" type="number" step="0.05" min="0" style="width:75px;" /></label>
+          <label class="sub" style="margin:0;"><input id="coderEnablePlanner" type="checkbox" /> Enable Job Planner</label>
+          <label class="sub" style="margin:0;"><input id="coderEnableRunCmd" type="checkbox" /> Allow run_cmd</label>
+        </div>
+        <div>
+          <div class="label" style="margin-bottom:4px;">Tier 1 — Locked Protocol Core (Read-Only)</div>
+          <pre style="margin:0;color:var(--muted);max-height:110px;font-size:11px;">[Worker Core] Surgical 8GB VRAM coding agent · Environment rule · Tool list (scan_file, read_lines, replace_lines, patch_file[, run_cmd]) · Single tool call per turn.
+[Planner Core] Structural line map (up to 35 L&lt;num&gt; entries from target file) · Strict JSON array schema (id, title, target_file, line_hint, instructions, must_contain, require_edit).</pre>
+        </div>
+        <div class="grid-2" style="margin-bottom:0;">
+          <div>
+            <div class="label" style="margin-bottom:4px;">Tier 2 — Worker Behavioral Rules (<code>coder_worker_style</code>)</div>
+            <textarea id="coderWorkerStyle" rows="3" style="min-height:76px;"></textarea>
+          </div>
+          <div>
+            <div class="label" style="margin-bottom:4px;">Tier 2 — Planner Decomposition Rules (<code>coder_planner_style</code>)</div>
+            <textarea id="coderPlannerStyle" rows="3" style="min-height:76px;"></textarea>
+          </div>
+        </div>
+        <div>
+          <div class="label" style="margin-bottom:4px;">Retry Nudge Template (<code>coder_retry_template</code> · supports <code>{{error}}</code>, <code>{{line_hint}}</code>)</div>
+          <textarea id="coderRetryTemplate" rows="2" style="min-height:54px;"></textarea>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="saveCoderTuning()">Save Coder Tuning</button>
+          <button onclick="resetCoderTier2Templates()">Reset Tier-2 Templates</button>
+          <span class="sub" id="coderTuningMsg" style="margin:0;"></span>
+        </div>
+      </div>
+    </details>
+
     <div id="coderJobSlider" class="card" style="display:none;padding:10px 12px;margin-bottom:12px;"></div>
     <div id="coderJobDetail" class="sub" style="display:none;margin:-6px 0 10px 0;padding:8px 10px;background:var(--card2);border:1px solid var(--border);border-radius:6px;"></div>
 
@@ -879,7 +918,51 @@ async function loadConfig() {
   if ($('cfgWorkspacesDir')) {
     $('cfgWorkspacesDir').value = currentCfg.workspaces_dir || 'workspaces';
   }
+  populateCoderTuning(currentCfg);
   renderProfilesAndRoutes(currentCfg);
+}
+
+const DEFAULT_CODER_WORKER_STYLE = 'Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.\nDo NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly.';
+const DEFAULT_CODER_PLANNER_STYLE = 'Decompose into 3–4 small, single-block subtasks of <=80 lines each.';
+const DEFAULT_CODER_RETRY_TEMPLATE = 'Previous attempt failed ({{error}}). Read ONLY the target line range ({{line_hint}}) with read_lines, then immediately apply the edit using replace_lines or patch_file.';
+
+function populateCoderTuning(cfg) {
+  const am = (cfg && cfg.agent_mode) || {};
+  if ($('coderThinkCharLimit')) $('coderThinkCharLimit').value = am.coder_think_char_limit ?? 8500;
+  if ($('coderStepsPerJob')) $('coderStepsPerJob').value = am.coder_steps_per_job ?? 10;
+  if ($('coderMaxAttempts')) $('coderMaxAttempts').value = am.coder_max_attempts ?? 2;
+  if ($('coderRepPenalty')) $('coderRepPenalty').value = am.coder_repetition_penalty ?? 1.12;
+  if ($('coderPresPenalty')) $('coderPresPenalty').value = am.coder_presence_penalty ?? 0.4;
+  if ($('coderEnablePlanner')) $('coderEnablePlanner').checked = am.coder_enable_planner !== false;
+  if ($('coderEnableRunCmd')) $('coderEnableRunCmd').checked = !!am.coder_enable_run_cmd;
+  if ($('coderWorkerStyle')) $('coderWorkerStyle').value = am.coder_worker_style || DEFAULT_CODER_WORKER_STYLE;
+  if ($('coderPlannerStyle')) $('coderPlannerStyle').value = am.coder_planner_style || DEFAULT_CODER_PLANNER_STYLE;
+  if ($('coderRetryTemplate')) $('coderRetryTemplate').value = am.coder_retry_template || DEFAULT_CODER_RETRY_TEMPLATE;
+}
+
+function resetCoderTier2Templates() {
+  if ($('coderWorkerStyle')) $('coderWorkerStyle').value = DEFAULT_CODER_WORKER_STYLE;
+  if ($('coderPlannerStyle')) $('coderPlannerStyle').value = DEFAULT_CODER_PLANNER_STYLE;
+  if ($('coderRetryTemplate')) $('coderRetryTemplate').value = DEFAULT_CODER_RETRY_TEMPLATE;
+  if ($('coderTuningMsg')) $('coderTuningMsg').textContent = 'Defaults restored (click Save Coder Tuning to persist).';
+}
+
+async function saveCoderTuning() {
+  if (!currentCfg) await loadConfig();
+  currentCfg.agent_mode = currentCfg.agent_mode || {};
+  currentCfg.agent_mode.coder_think_char_limit = Math.max(0, parseInt($('coderThinkCharLimit').value || '0', 10));
+  currentCfg.agent_mode.coder_steps_per_job = Math.max(1, parseInt($('coderStepsPerJob').value || '10', 10));
+  currentCfg.agent_mode.coder_max_attempts = Math.max(1, parseInt($('coderMaxAttempts').value || '2', 10));
+  currentCfg.agent_mode.coder_repetition_penalty = Math.max(0.5, parseFloat($('coderRepPenalty').value || '1.12'));
+  currentCfg.agent_mode.coder_presence_penalty = Math.max(0, parseFloat($('coderPresPenalty').value || '0.4'));
+  currentCfg.agent_mode.coder_enable_planner = !!$('coderEnablePlanner').checked;
+  currentCfg.agent_mode.coder_enable_run_cmd = !!$('coderEnableRunCmd').checked;
+  currentCfg.agent_mode.coder_worker_style = $('coderWorkerStyle').value.trim() || DEFAULT_CODER_WORKER_STYLE;
+  currentCfg.agent_mode.coder_planner_style = $('coderPlannerStyle').value.trim() || DEFAULT_CODER_PLANNER_STYLE;
+  currentCfg.agent_mode.coder_retry_template = $('coderRetryTemplate').value.trim() || DEFAULT_CODER_RETRY_TEMPLATE;
+  $('cfgBox').value = JSON.stringify(currentCfg, null, 2);
+  await saveConfig();
+  if ($('coderTuningMsg')) $('coderTuningMsg').textContent = 'Coder tuning saved to paged_proxy.json.';
 }
 
 function renderProfilesAndRoutes(cfg) {

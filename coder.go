@@ -315,20 +315,33 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 		fileListHint = "\nTop-level files: " + strings.Join(rootFiles, ", ")
 	}	
 
-	sysPrompt := fmt.Sprintf(`You are a fast, surgical coding agent running on an 8GB VRAM GPU (16K context window).
-Workspace: %s.%s
-%s
-You have ONLY 5 tools:
+	workerToolList := `You have ONLY 4 tools:
+1. scan_file(path, query) — search any file across pages with exact line numbers.
+2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
+3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
+4. patch_file(path, old_text, new_text) — replace an exact block in a file (do NOT include L<num>: prefixes).`
+	if cfg.AgentMode.CoderEnableRunCmd {
+		workerToolList = `You have ONLY 5 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
 2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
 3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
 4. patch_file(path, old_text, new_text) — replace an exact block in a file (do NOT include L<num>: prefixes).
-5. run_cmd(command) — run a shell command in the workspace.
+5. run_cmd(command) — run a shell command in the workspace.`
+	}
+	workerStyle := strings.TrimSpace(cfg.AgentMode.CoderWorkerStyle)
+	if workerStyle == "" {
+		workerStyle = defaultCoderWorkerStyle
+	}
+	sysPrompt := fmt.Sprintf(`You are a fast, surgical coding agent running on an 8GB VRAM GPU (16K context window).
+Workspace: %s.%s
+%s
+%s
 
-Rules:
+Protocol Rules:
 - Call ONLY ONE tool per response. Never emit multiple <tool_call> blocks in a single turn.
-- Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.
-- Do NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly.`, workDir, fileListHint, envRule)
+
+Behavioral Rules:
+%s`, workDir, fileListHint, envRule, workerToolList, workerStyle)
 
 	tools := []map[string]interface{}{
 		{
@@ -395,7 +408,9 @@ Rules:
 				},
 			},
 		},
-		{
+	}
+	if cfg.AgentMode.CoderEnableRunCmd {
+		tools = append(tools, map[string]interface{}{
 			"type": "function",
 			"function": map[string]interface{}{
 				"name":        "run_cmd",
@@ -408,7 +423,7 @@ Rules:
 					"required": []string{"command"},
 				},
 			},
-		},
+		})
 	}
 
 	emit("status", map[string]interface{}{
@@ -432,10 +447,33 @@ Rules:
 	}
 	httpClient := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: hdrTimeout}}
 
-	jobs := planCoderJobs(ctx, httpClient, upstream, apiKey, req.Model, req.Prompt, fileListHint)
+	maxAttempts := cfg.AgentMode.CoderMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 2
+	}
+	thinkCharLimit := cfg.AgentMode.CoderThinkCharLimit
+	if thinkCharLimit < 0 {
+		thinkCharLimit = 8500
+	}
+	repPenalty := cfg.AgentMode.CoderRepetitionPenalty
+	if repPenalty <= 0 {
+		repPenalty = 1.12
+	}
+	presPenalty := cfg.AgentMode.CoderPresencePenalty
+	if presPenalty < 0 {
+		presPenalty = 0.4
+	}
+	plannerStyle := strings.TrimSpace(cfg.AgentMode.CoderPlannerStyle)
+	if plannerStyle == "" {
+		plannerStyle = defaultCoderPlannerStyle
+	}
+	jobs := planCoderJobs(ctx, httpClient, upstream, apiKey, req.Model, workDir, req.Prompt, fileListHint, cfg.AgentMode.CoderEnablePlanner, plannerStyle, maxAttempts, repPenalty, presPenalty)
 	emit("job_plan", map[string]interface{}{"jobs": jobs})
 
-	perAttemptSteps := 10
+	perAttemptSteps := cfg.AgentMode.CoderStepsPerJob
+	if perAttemptSteps <= 0 {
+		perAttemptSteps = 10
+	}
 	if req.MaxSteps != nil && *req.MaxSteps > 0 && *req.MaxSteps < perAttemptSteps {
 		perAttemptSteps = *req.MaxSteps
 	}
@@ -486,11 +524,17 @@ Rules:
 			fmt.Fprintf(&taskPrompt, "\nCompleted tasks:\n- %s\n", strings.Join(completedLedger, "\n- "))
 		}
 		if job.LastError != "" {
-			if strings.HasPrefix(job.LastError, "0 edits applied to ") && job.TargetFile != "" {
-				fmt.Fprintf(&taskPrompt, "\nPrevious attempt FAILED verification: %s\nDo NOT read any more files. Immediately call replace_lines or patch_file on %s.\n", job.LastError, job.TargetFile)
-			} else {
-				fmt.Fprintf(&taskPrompt, "\nPrevious attempt FAILED verification: %s\nFix this specifically.\n", job.LastError)
+			retryTmpl := strings.TrimSpace(cfg.AgentMode.CoderRetryTemplate)
+			if retryTmpl == "" {
+				retryTmpl = defaultCoderRetryTemplate
 			}
+			lineHint := job.LineHint
+			if lineHint == "" {
+				lineHint = "relevant section"
+			}
+			nudge := strings.ReplaceAll(retryTmpl, "{{error}}", job.LastError)
+			nudge = strings.ReplaceAll(nudge, "{{line_hint}}", lineHint)
+			fmt.Fprintf(&taskPrompt, "\n%s\n", nudge)
 		}
 
 		messages := []map[string]interface{}{
@@ -532,8 +576,8 @@ Rules:
 				"max_tokens":         maxToks,
 				"stream":             true,
 				"temperature":        0.25,
-				"presence_penalty":   0.4,
-				"repetition_penalty": 1.12,
+				"presence_penalty":   presPenalty,
+				"repetition_penalty": repPenalty,
 			})
 
 			httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, upstream, bytes.NewReader(reqBody))
@@ -607,8 +651,8 @@ Rules:
 						"step":  globalStep,
 						"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
 					})
-					if thinkBuf.Len() > 2800 {
-						thinkBreakReason = "thinking exceeded 2800 chars without closing </think>"
+					if thinkCharLimit > 0 && thinkBuf.Len() > thinkCharLimit {
+						thinkBreakReason = fmt.Sprintf("thinking exceeded %d chars without closing </think>", thinkCharLimit)
 						break scanLoop
 					}
 					if hasRepeatedSubstring(thinkBuf.String(), 45, 3) {
@@ -641,8 +685,8 @@ Rules:
 							"step":  globalStep,
 							"tps":   float64(tokCount) / maxFloat(time.Since(stepStart).Seconds(), 0.1),
 						})
-						if thinkBuf.Len() > 2800 {
-							thinkBreakReason = "thinking exceeded 2800 chars without closing </think>"
+						if thinkCharLimit > 0 && thinkBuf.Len() > thinkCharLimit {
+							thinkBreakReason = fmt.Sprintf("thinking exceeded %d chars without closing </think>", thinkCharLimit)
 							break scanLoop
 						}
 						if hasRepeatedSubstring(thinkBuf.String(), 45, 3) {
@@ -833,21 +877,63 @@ func detectTargetFileFromPrompt(prompt string) string {
 	return ""
 }
 
-func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, model, prompt, fileListHint string) []JobTask {
+var structuralLineRe = regexp.MustCompile(`(?i)(<div\s+id=|<button|function\s+|func\s+)`)
+
+func scanStructuralLines(workDir, targetFile string) string {
+	if strings.TrimSpace(targetFile) == "" {
+		return ""
+	}
+	cleanWD := filepath.Clean(workDir)
+	full := filepath.Clean(filepath.Join(workDir, targetFile))
+	lowWD := strings.ToLower(cleanWD)
+	lowFull := strings.ToLower(full)
+	if lowFull != lowWD && !strings.HasPrefix(lowFull, lowWD+string(filepath.Separator)) {
+		return ""
+	}
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	var hits []string
+	for i, ln := range lines {
+		if structuralLineRe.MatchString(ln) {
+			trimmed := strings.TrimSpace(ln)
+			if len(trimmed) > 120 {
+				trimmed = trimmed[:120] + "..."
+			}
+			hits = append(hits, fmt.Sprintf("L%d: %s", i+1, trimmed))
+			if len(hits) >= 35 {
+				break
+			}
+		}
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\nStructural line map of %s:\n%s", targetFile, strings.Join(hits, "\n"))
+}
+
+func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, model, workDir, prompt, fileListHint string, enablePlanner bool, plannerStyle string, maxAttempts int, repPenalty, presPenalty float64) []JobTask {
+	targetFile := detectTargetFileFromPrompt(prompt)
 	fallback := []JobTask{{
 		ID:           "job-1",
 		Title:        truncateRunes(prompt, 48),
-		TargetFile:   detectTargetFileFromPrompt(prompt),
+		TargetFile:   targetFile,
 		Instructions: prompt,
 		RequireEdit:  true,
-		MaxAttempts:  2,
+		MaxAttempts:  maxAttempts,
 		Status:       "queued",
 	}}
+	if !enablePlanner {
+		return fallback
+	}
 
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	plannerSys := "Do not read files or overthink. Output ONLY a raw JSON array of 3-4 small subtasks (each touching one section of <=80 lines) with require_edit: true. Fields: id, title, target_file, line_hint, instructions, must_contain (string array), require_edit (bool). No markdown prose."
+	structMap := scanStructuralLines(workDir, targetFile)
+	plannerSys := fmt.Sprintf("Do not read files or overthink. Output ONLY a raw JSON array of subtasks with require_edit: true. Fields: id, title, target_file, line_hint, instructions, must_contain (string array), require_edit (bool). No markdown prose.\n%s\n\nDecomposition Rules:\n%s", structMap, plannerStyle)
 	reqBody, _ := json.Marshal(map[string]interface{}{
 		"model": model,
 		"messages": []map[string]string{
@@ -856,8 +942,8 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		},
 		"max_tokens":         1024,
 		"temperature":        0.15,
-		"presence_penalty":   0.4,
-		"repetition_penalty": 1.12,
+		"presence_penalty":   presPenalty,
+		"repetition_penalty": repPenalty,
 		"stream":             false,
 	})
 
@@ -914,7 +1000,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 			jobs[i].Title = fmt.Sprintf("Step %d", i+1)
 		}
 		if jobs[i].MaxAttempts <= 0 {
-			jobs[i].MaxAttempts = 2
+			jobs[i].MaxAttempts = maxAttempts
 		}
 		jobs[i].Attempts = 0
 		jobs[i].Status = "queued"
