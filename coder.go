@@ -486,7 +486,11 @@ Rules:
 			fmt.Fprintf(&taskPrompt, "\nCompleted tasks:\n- %s\n", strings.Join(completedLedger, "\n- "))
 		}
 		if job.LastError != "" {
-			fmt.Fprintf(&taskPrompt, "\nPrevious attempt FAILED verification: %s\nFix this specifically.\n", job.LastError)
+			if strings.HasPrefix(job.LastError, "0 edits applied to ") && job.TargetFile != "" {
+				fmt.Fprintf(&taskPrompt, "\nPrevious attempt FAILED verification: %s\nDo NOT read any more files. Immediately call replace_lines or patch_file on %s.\n", job.LastError, job.TargetFile)
+			} else {
+				fmt.Fprintf(&taskPrompt, "\nPrevious attempt FAILED verification: %s\nFix this specifically.\n", job.LastError)
+			}
 		}
 
 		messages := []map[string]interface{}{
@@ -820,12 +824,22 @@ func cloneJobTask(j JobTask) JobTask {
 	return cp
 }
 
+var promptTargetFileRe = regexp.MustCompile(`(?i)\b([A-Za-z0-9_./\\-]+\.(?:html|go|js|py))\b`)
+
+func detectTargetFileFromPrompt(prompt string) string {
+	if m := promptTargetFileRe.FindStringSubmatch(prompt); len(m) == 2 {
+		return filepath.ToSlash(strings.TrimSpace(m[1]))
+	}
+	return ""
+}
+
 func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, model, prompt, fileListHint string) []JobTask {
 	fallback := []JobTask{{
 		ID:           "job-1",
 		Title:        truncateRunes(prompt, 48),
+		TargetFile:   detectTargetFileFromPrompt(prompt),
 		Instructions: prompt,
-		RequireEdit:  false,
+		RequireEdit:  true,
 		MaxAttempts:  2,
 		Status:       "queued",
 	}}
@@ -833,7 +847,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	plannerSys := "Break the coding task into 3 to 5 small, single-block JobTask JSON objects (each touching ONE contiguous block under ~80 lines so it finishes in 3-5 tool steps). Output ONLY a JSON array with fields: id, title, target_file, line_hint, instructions, must_contain (string array), require_edit (bool). No markdown prose."
+	plannerSys := "Do not read files or overthink. Output ONLY a raw JSON array of 3-4 small subtasks (each touching one section of <=80 lines) with require_edit: true. Fields: id, title, target_file, line_hint, instructions, must_contain (string array), require_edit (bool). No markdown prose."
 	reqBody, _ := json.Marshal(map[string]interface{}{
 		"model": model,
 		"messages": []map[string]string{
@@ -878,6 +892,8 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		return fallback
 	}
 	content := stripThinkBlocks(parsed.Choices[0].Message.Content)
+	content = strings.ReplaceAll(content, "```json", "")
+	content = strings.ReplaceAll(content, "```", "")
 	start := strings.IndexByte(content, '[')
 	end := strings.LastIndexByte(content, ']')
 	if start < 0 || end <= start {
@@ -948,7 +964,7 @@ func verifyJobTask(workDir string, task JobTask, beforeHash string) string {
 
 	afterHash := fileSHA256(full)
 	if task.RequireEdit && afterHash == beforeHash {
-		return "target file was not modified"
+		return fmt.Sprintf("0 edits applied to %s (stopped after reading)", task.TargetFile)
 	}
 
 	rawBytes, err := os.ReadFile(full)
