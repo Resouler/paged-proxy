@@ -165,39 +165,55 @@ func buildRsrcSyso(ico []byte) []byte {
 	for i := 0; i < count; i++ {
 		writeEntry(uint32(i+1), leafBase+uint32(i*24), true)
 	}
+	// Relocations for the (count+1) DataEntry RVAs
+	numRelocs := uint16(totalLeaves)
+	relocOff := uint32(20 + 40 + len(rsrcBytes))
+	symTabOff := relocOff + uint32(numRelocs)*10
 
-	// Type 14 (RT_GROUP_ICON)
-	writeDir(1)
-	writeEntry(1, leafBase+uint32(count*24), true)
+	var coff bytes.Buffer
+	// COFF Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664)
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0x8664))
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(1)) // NumberOfSections
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // TimeDateStamp
+	_ = binary.Write(&coff, binary.LittleEndian, symTabOff) // PointerToSymbolTable
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(1)) // NumberOfSymbols
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0)) // SizeOfOptionalHeader
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0)) // Characteristics
 
-	// Language leaves (lang=0x0409)
-	dataEntryBase := leafBase + uint32(leavesSize)
+	// Section Header: ".rsrc\x00\x00\x00"
+	coff.Write([]byte{'.', 'r', 's', 'r', 'c', 0, 0, 0})
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))              // VirtualSize
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))              // VirtualAddress
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(len(rsrcBytes))) // SizeOfRawData
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(20+40))          // PointerToRawData
+	_ = binary.Write(&coff, binary.LittleEndian, relocOff)               // PointerToRelocations
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))              // PointerToLinenumbers
+	_ = binary.Write(&coff, binary.LittleEndian, numRelocs)              // NumberOfRelocations
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0))              // NumberOfLinenumbers
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0x40000040))     // INITIALIZED_DATA | MEM_READ
+
+	coff.Write(rsrcBytes)
+
+	// IMAGE_REL_AMD64_ADDR32NB (0x0003) for each DataEntry OffsetToData field
 	for i := 0; i < totalLeaves; i++ {
-		writeDir(1)
-		writeEntry(0x0409, dataEntryBase+uint32(i*16), false)
+		_ = binary.Write(&coff, binary.LittleEndian, dataEntryBase+uint32(i*16))
+		_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // symbol table index 0 (.rsrc)
+		_ = binary.Write(&coff, binary.LittleEndian, uint16(0x0003))
 	}
 
-	// Resource Data Entries (RVAs relative to .rsrc section start)
-	payloadOff := headerTotal
-	for _, e := range entries {
-		_ = binary.Write(&rsrc, binary.LittleEndian, payloadOff)
-		_ = binary.Write(&rsrc, binary.LittleEndian, uint32(len(e.data)))
-		_ = binary.Write(&rsrc, binary.LittleEndian, uint32(0))
-		_ = binary.Write(&rsrc, binary.LittleEndian, uint32(0))
-		payloadOff += uint32(len(e.data))
-	}
-	_ = binary.Write(&rsrc, binary.LittleEndian, payloadOff)
-	_ = binary.Write(&rsrc, binary.LittleEndian, uint32(len(grpBytes)))
-	_ = binary.Write(&rsrc, binary.LittleEndian, uint32(0))
-	_ = binary.Write(&rsrc, binary.LittleEndian, uint32(0))
+	// Symbol Table: 1 entry (18 bytes) defining ".rsrc" at index 0
+	coff.Write([]byte{'.', 'r', 's', 'r', 'c', 0, 0, 0}) // Name
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0)) // Value
+	_ = binary.Write(&coff, binary.LittleEndian, int16(1))  // SectionNumber (1 = .rsrc)
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0)) // Type
+	coff.WriteByte(3)                                       // StorageClass (IMAGE_SYM_CLASS_STATIC = 3)
+	coff.WriteByte(0)                                       // NumberOfAuxSymbols
 
-	// Payloads
-	for _, e := range entries {
-		rsrc.Write(e.data)
-	}
-	rsrc.Write(grpBytes)
-	rsrcBytes := rsrc.Bytes()
+	// String Table: 4-byte total size header (minimum valid COFF string table)
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(4))
 
+	return coff.Bytes()
+}
 	// Relocations for the (count+1) DataEntry RVAs
 	numRelocs := uint16(totalLeaves)
 	relocOff := uint32(20 + 40 + len(rsrcBytes))
