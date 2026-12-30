@@ -242,6 +242,7 @@ func (s *ProxyServer) Routes() http.Handler {
 	mux.HandleFunc("/stats", s.handleStatus)
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/pages", s.handlePages)
+	mux.HandleFunc("/v1/workspace/files", s.handleWorkspaceFiles)
 	mux.HandleFunc("/v1/checkpoints", s.handleCheckpoints)
 	mux.HandleFunc("/v1/config", s.handleConfig)
 	mux.HandleFunc("/v1/messages", s.handleAnthropicMessages)
@@ -411,6 +412,7 @@ func (s *ProxyServer) buildStatusMap() map[string]interface{} {
 		"max_virtual_tokens":           cfg.EffectiveMaxVirtualTokens(),
 		"virtual_pages_count":          len(pages),
 		"workspaces":                   s.pm.ListWorkspaces(),
+		"prebaked_files":               s.pm.ListPrebakedFiles(),
 		"undo_snapshots":               s.pm.ListUndoSnapshots(),
 		"tracebacks_collapsed":         s.pm.tracebacksCleaned.Load(),
 		"nudge_events_triggered":       s.nudgeCount.Load(),
@@ -933,6 +935,24 @@ func (s *ProxyServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.buildStatusMap())
 }
 
+func (s *ProxyServer) handleWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
+	_, _, page0Toks := s.pm.ListPages()
+	workspaces := s.pm.ListWorkspaces()
+	wsID := "ws_default"
+	wsHash := ""
+	if len(workspaces) > 0 {
+		latest := workspaces[len(workspaces)-1]
+		wsID = latest.WorkspaceID
+		wsHash = latest.Page0Hash
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"workspace_id": wsID,
+		"page0_hash":   wsHash,
+		"page0_tokens": page0Toks,
+		"files":        s.pm.ListPrebakedFiles(),
+	})
+}
+
 func (s *ProxyServer) handlePages(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 	beURL, _, _, _, _ := s.resolveRoute(cfg, "")
@@ -960,7 +980,7 @@ func (s *ProxyServer) handlePages(w http.ResponseWriter, r *http.Request) {
 			return
 		case "prebake":
 			s.pm.PrebakeWorkspace(cfg)
-			writeJSON(w, http.StatusOK, map[string]interface{}{"prebaked": true})
+			writeJSON(w, http.StatusOK, map[string]interface{}{"prebaked": true, "prebaked_files": s.pm.ListPrebakedFiles()})
 			return
 		}
 	}

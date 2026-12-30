@@ -54,49 +54,49 @@
     </details>
 
     <textarea id="coderPromptInput" rows="7" style="min-height:210px;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
-  </div>
 
-  <details id="coderUnderHood" class="card hood-drawer" style="padding:10px 12px;">
-    <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--muted);">⚙️ Under the Hood — 2-Tier Coder Prompt &amp; Engine Tuning</summary>
-    <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
-      <div class="row">
-        <label class="sub" style="margin:0;">Think Char Limit (0=off): <input id="coderThinkCharLimit" type="number" min="0" style="width:85px;" /></label>
-        <label class="sub" style="margin:0;">Steps / Job: <input id="coderStepsPerJob" type="number" min="1" style="width:65px;" /></label>
-        <label class="sub" style="margin:0;">Max Attempts: <input id="coderMaxAttempts" type="number" min="1" style="width:65px;" /></label>
-        <label class="sub" style="margin:0;">Repetition Penalty: <input id="coderRepPenalty" type="number" step="0.01" min="0.5" style="width:75px;" /></label>
-        <label class="sub" style="margin:0;">Presence Penalty: <input id="coderPresPenalty" type="number" step="0.05" min="0" style="width:75px;" /></label>
-        <label class="sub" style="margin:0;">Planner Max Tokens: <input id="coderPlannerMaxTokens" type="number" min="256" style="width:85px;" /></label>
-        <label class="sub" style="margin:0;">Loop Window Chars (0=off): <input id="coderLoopChars" type="number" min="0" style="width:75px;" /></label>
-        <label class="sub" style="margin:0;">Loop Repeats: <input id="coderLoopRepeats" type="number" min="2" style="width:65px;" /></label>
-        <label class="sub" style="margin:0;"><input id="coderEnablePlanner" type="checkbox" /> Enable Job Planner</label>
-        <label class="sub" style="margin:0;"><input id="coderEnableRunCmd" type="checkbox" /> Allow run_cmd</label>
-      </div>
-      <div>
-        <div class="label" style="margin-bottom:4px;">Tier 1 — Locked Protocol Core (Read-Only)</div>
-        <pre style="margin:0;color:var(--muted);max-height:110px;font-size:11px;">[Worker Core] Surgical 8GB VRAM coding agent · Environment rule · Tool list (scan_file, read_lines, replace_lines, patch_file[, run_cmd]) · Single tool call per turn.
+    <details id="coderUnderHood" class="hood-drawer" style="margin-top:10px;">
+      <summary style="color:var(--muted);">⚙️ Under the Hood — 2-Tier Coder Prompt &amp; Engine Tuning</summary>
+      <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
+        <div class="row">
+          <label class="sub" style="margin:0;">Think Char Limit (0=off): <input id="coderThinkCharLimit" type="number" min="0" style="width:85px;" /></label>
+          <label class="sub" style="margin:0;">Steps / Job: <input id="coderStepsPerJob" type="number" min="1" style="width:65px;" /></label>
+          <label class="sub" style="margin:0;">Max Attempts: <input id="coderMaxAttempts" type="number" min="1" style="width:65px;" /></label>
+          <label class="sub" style="margin:0;">Repetition Penalty: <input id="coderRepPenalty" type="number" step="0.01" min="0.5" style="width:75px;" /></label>
+          <label class="sub" style="margin:0;">Presence Penalty: <input id="coderPresPenalty" type="number" step="0.05" min="0" style="width:75px;" /></label>
+          <label class="sub" style="margin:0;">Planner Max Tokens: <input id="coderPlannerMaxTokens" type="number" min="256" style="width:85px;" /></label>
+          <label class="sub" style="margin:0;">Loop Window Chars (0=off): <input id="coderLoopChars" type="number" min="0" style="width:75px;" /></label>
+          <label class="sub" style="margin:0;">Loop Repeats: <input id="coderLoopRepeats" type="number" min="2" style="width:65px;" /></label>
+          <label class="sub" style="margin:0;"><input id="coderEnablePlanner" type="checkbox" /> Enable Job Planner</label>
+          <label class="sub" style="margin:0;"><input id="coderEnableRunCmd" type="checkbox" /> Allow run_cmd</label>
+        </div>
+        <div>
+          <div class="label" style="margin-bottom:4px;">Tier 1 — Locked Protocol Core (Read-Only)</div>
+          <pre style="margin:0;color:var(--muted);max-height:110px;font-size:11px;">[Worker Core] Surgical 8GB VRAM coding agent · Environment rule · Tool list (scan_file, read_lines, replace_lines, patch_file[, run_cmd]) · Single tool call per turn.
 [Planner Core] Structural line map (up to 35 L&lt;num&gt; entries from target file) · Strict JSON array schema (id, title, target_file, line_hint, instructions, must_contain, mode, require_edit).</pre>
-      </div>
-      <div class="grid-2" style="margin-bottom:0;">
-        <div>
-          <div class="label" style="margin-bottom:4px;">Tier 2 — Worker Behavioral Rules (<code>coder_worker_style</code>)</div>
-          <textarea id="coderWorkerStyle" rows="3" style="min-height:76px;"></textarea>
+        </div>
+        <div class="grid-2" style="margin-bottom:0;">
+          <div>
+            <div class="label" style="margin-bottom:4px;">Tier 2 — Worker Behavioral Rules (<code>coder_worker_style</code>)</div>
+            <textarea id="coderWorkerStyle" rows="3" style="min-height:76px;"></textarea>
+          </div>
+          <div>
+            <div class="label" style="margin-bottom:4px;">Tier 2 — Planner Decomposition Rules (<code>coder_planner_style</code>)</div>
+            <textarea id="coderPlannerStyle" rows="3" style="min-height:76px;"></textarea>
+          </div>
         </div>
         <div>
-          <div class="label" style="margin-bottom:4px;">Tier 2 — Planner Decomposition Rules (<code>coder_planner_style</code>)</div>
-          <textarea id="coderPlannerStyle" rows="3" style="min-height:76px;"></textarea>
+          <div class="label" style="margin-bottom:4px;">Retry Nudge Template (<code>coder_retry_template</code> · supports <code>{{error}}</code>, <code>{{line_hint}}</code>)</div>
+          <textarea id="coderRetryTemplate" rows="2" style="min-height:54px;"></textarea>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="saveCoderTuning()">Save Coder Tuning</button>
+          <button onclick="resetCoderTier2Templates()">Reset Tier-2 Templates</button>
+          <span class="sub" id="coderTuningMsg" style="margin:0;"></span>
         </div>
       </div>
-      <div>
-        <div class="label" style="margin-bottom:4px;">Retry Nudge Template (<code>coder_retry_template</code> · supports <code>{{error}}</code>, <code>{{line_hint}}</code>)</div>
-        <textarea id="coderRetryTemplate" rows="2" style="min-height:54px;"></textarea>
-      </div>
-      <div class="row">
-        <button class="primary" onclick="saveCoderTuning()">Save Coder Tuning</button>
-        <button onclick="resetCoderTier2Templates()">Reset Tier-2 Templates</button>
-        <span class="sub" id="coderTuningMsg" style="margin:0;"></span>
-      </div>
-    </div>
-  </details>
+    </details>
+  </div>
 
   <div id="coderFeed" style="display:flex;flex-direction:column;gap:8px;"></div>
 </div>

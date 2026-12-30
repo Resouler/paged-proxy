@@ -598,6 +598,13 @@ type UndoSnapshot struct {
 	SizeBytes  int64     `json:"size_bytes"`
 }
 
+type PrebakedFileInfo struct {
+	Path        string `json:"path"`
+	Tokens      int    `json:"tokens"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	Status      string `json:"status"`
+}
+
 type PageManager struct {
 	mu                 sync.RWMutex
 	pagesDir           string
@@ -609,6 +616,7 @@ type PageManager struct {
 	wsOrder            []string
 	briefs             map[string]WorkspaceBrief
 	undoSnapshots      []UndoSnapshot
+	prebakedFiles      map[string]PrebakedFileInfo
 	readAheadCache     map[string]string
 	page0ID            string
 	page0Hash          string
@@ -641,6 +649,7 @@ func NewPageManager(pagesDir string) *PageManager {
 		pages:          make(map[string]*VirtualPage),
 		workspaces:     make(map[string]*WorkspacePool),
 		briefs:         make(map[string]WorkspaceBrief),
+		prebakedFiles:  make(map[string]PrebakedFileInfo),
 		readAheadCache: make(map[string]string),
 		symbols:        make(map[string][]string),
 		checkpoints:    make(map[string]KVCheckpoint),
@@ -1967,11 +1976,59 @@ func (pm *PageManager) RunPagedScanTool(cfg ProxyConfig, model, pinnedSys, argsJ
 	return out
 }
 
+func (pm *PageManager) ListPrebakedFiles() []PrebakedFileInfo {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if len(pm.prebakedFiles) > 0 {
+		out := make([]PrebakedFileInfo, 0, len(pm.prebakedFiles))
+		for _, pf := range pm.prebakedFiles {
+			out = append(out, pf)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+		return out
+	}
+	agg := make(map[string]*PrebakedFileInfo)
+	for _, id := range pm.order {
+		vp, ok := pm.pages[id]
+		if !ok || !strings.HasPrefix(vp.Label, "prebake:") {
+			continue
+		}
+		rest := strings.TrimPrefix(vp.Label, "prebake:")
+		if hashIdx := strings.LastIndex(rest, "#"); hashIdx > 0 {
+			rest = rest[:hashIdx]
+		}
+		cur, exists := agg[rest]
+		if !exists {
+			cur = &PrebakedFileInfo{
+				Path:        rest,
+				WorkspaceID: vp.WorkspaceID,
+				Status:      "Pinned in Page 0",
+			}
+			agg[rest] = cur
+		}
+		cur.Tokens += vp.EstTokens
+	}
+	out := make([]PrebakedFileInfo, 0, len(agg))
+	for _, pf := range agg {
+		out = append(out, *pf)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
 func (pm *PageManager) PrebakeWorkspace(cfg ProxyConfig) {
 	out, err := exec.Command("git", "diff", "--name-only").Output()
 	if err != nil {
 		return
 	}
+	wsID := "ws_default"
+	pm.mu.RLock()
+	if pm.page0ID != "" {
+		if p0, ok := pm.pages[pm.page0ID]; ok && p0.WorkspaceID != "" {
+			wsID = p0.WorkspaceID
+		}
+	}
+	pm.mu.RUnlock()
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		f := strings.TrimSpace(line)
 		if f == "" {
@@ -1982,6 +2039,14 @@ func (pm *PageManager) PrebakeWorkspace(cfg ProxyConfig) {
 			continue
 		}
 		pm.ExtractAndRecordSymbols(f, string(data))
+		pm.mu.Lock()
+		pm.prebakedFiles[f] = PrebakedFileInfo{
+			Path:        f,
+			Tokens:      EstimateTokens(string(data)),
+			WorkspaceID: wsID,
+			Status:      "Pinned in Page 0",
+		}
+		pm.mu.Unlock()
 		for i, p := range splitPages(string(data), cfg.PageChars, cfg.OverlapChars) {
 			pm.RegisterPage(fmt.Sprintf("prebake:%s#%d", f, i+1), p, 0, false, cfg)
 			pm.prebakeCount.Add(1)

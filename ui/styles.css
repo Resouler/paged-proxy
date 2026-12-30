@@ -139,17 +139,128 @@ h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--fg); }
   font-weight: 700;
 }
 
+/* Page Tamagotchi Terrarium Banner */
+.tama-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 72px;
+  background: linear-gradient(90deg, rgba(15,23,42,0.95) 0%, var(--card) 55%, rgba(13,17,23,0.98) 100%);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  margin-bottom: 12px;
+  transition: border-color 0.3s ease, box-shadow 0.3s ease;
+}
+.tama-banner.thinking {
+  border-color: rgba(56,189,248,0.65);
+  box-shadow: 0 0 18px rgba(56,189,248,0.18), inset 0 0 12px rgba(250,204,21,0.08);
+}
+.tama-stage {
+  flex: 0 0 220px;
+  height: 58px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  background: #07110e;
+  cursor: pointer;
+}
+#pageTamaCanvas {
+  display: block;
+  width: 220px;
+  height: 58px;
+  image-rendering: pixelated;
+}
+.tama-center {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tama-speech-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tama-stage-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(63,185,80,0.6);
+  color: #56d364;
+  background: rgba(63,185,80,0.12);
+  white-space: nowrap;
+}
+.tama-speech {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--fg);
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 9px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tama-vitals {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.tama-vital {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 120px;
+  min-width: 110px;
+}
+.tama-vital-lbl {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.tama-bar {
+  flex: 1 1 auto;
+  height: 7px;
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.tama-bar-fill { height: 100%; transition: width 0.3s ease; }
+.tama-bar-fill.fuel { background: linear-gradient(90deg, #2ea043, #56d364); }
+.tama-bar-fill.energy { background: linear-gradient(90deg, #d29922, #facc15); }
+.tama-bar-fill.xp { background: linear-gradient(90deg, #2f81f7, #38bdf8); }
+.tama-vital-num { font-size: 10px; color: var(--muted); min-width: 24px; text-align: right; }
+.tama-actions { display: flex; gap: 6px; flex: 0 0 auto; flex-wrap: wrap; }
+.tama-actions button { padding: 6px 9px; font-size: 11px; white-space: nowrap; }
+@media (max-width: 860px) {
+  .tama-banner { flex-wrap: wrap; }
+  .tama-stage { flex: 0 0 auto; }
+  .tama-actions { width: 100%; justify-content: flex-end; }
+}
+
 .tab-panel { display: none; }
 .tab-panel.active {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 12px;
-  align-items: start;
+  align-items: stretch;
+  width: 100%;
 }
 
-.blk-full { grid-column: span 12; }
-.blk-half { grid-column: span 6; }
-.blk-quarter { grid-column: span 3; }
+.blk-full { grid-column: span 12; min-width: 0; width: 100%; }
+.blk-half { grid-column: span 6; min-width: 0; width: 100%; }
+.blk-quarter { grid-column: span 3; min-width: 0; width: 100%; }
 
 @media (max-width: 1100px) {
   .blk-quarter { grid-column: span 6; }
@@ -194,6 +305,14 @@ h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--fg); }
   margin-bottom: 0;
   display: flex;
   flex-direction: column;
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+}
+details.card,
+#coderFeed > .card,
+.blk-full > .card:not(:only-child) {
+  height: auto;
 }
 
 .hood-drawer {

@@ -1,0 +1,33 @@
+<div class="tama-banner" id="pageTamaBanner">
+  <div class="tama-stage" title="Click Page to pet him!">
+    <canvas id="pageTamaCanvas" width="220" height="58"></canvas>
+  </div>
+  <div class="tama-center">
+    <div class="tama-speech-row">
+      <span class="tama-stage-badge" id="tamaStageBadge">Lv.1 Hatchling</span>
+      <div class="tama-speech" id="tamaSpeech">Ready to page KV into 8GB VRAM!</div>
+    </div>
+    <div class="tama-vitals">
+      <div class="tama-vital" title="KV Fuel / Hunger — auto-feeds on pre-bake &amp; tokens served">
+        <span class="tama-vital-lbl">🥬 Fuel</span>
+        <div class="tama-bar"><div class="tama-bar-fill fuel" id="tamaFuelBar" style="width:78%"></div></div>
+        <span class="tama-vital-num" id="tamaFuelVal">78</span>
+      </div>
+      <div class="tama-vital" title="Shell Energy — recharges while GPU sleeps">
+        <span class="tama-vital-lbl">⚡ Energy</span>
+        <div class="tama-bar"><div class="tama-bar-fill energy" id="tamaEnergyBar" style="width:88%"></div></div>
+        <span class="tama-vital-num" id="tamaEnergyVal">88</span>
+      </div>
+      <div class="tama-vital" title="XP &amp; Evolution — earned from Coder jobs, Ask Page &amp; TurtleNet peers">
+        <span class="tama-vital-lbl">✨ XP</span>
+        <div class="tama-bar"><div class="tama-bar-fill xp" id="tamaXpBar" style="width:0%"></div></div>
+        <span class="tama-vital-num" id="tamaXpVal">0</span>
+      </div>
+    </div>
+  </div>
+  <div class="tama-actions">
+    <button type="button" onclick="tamaFeedLeaf()">🥬 Feed Leaf</button>
+    <button type="button" onclick="tamaTossBall()">🎾 Toss Ball</button>
+    <button type="button" id="tamaNapBtn" onclick="tamaToggleNap()">💤 Nap / Wake</button>
+  </div>
+</div>

@@ -21,6 +21,11 @@ let studioLayout = null;
 let studioSource = 'embedded';
 let tabBannerTimer = null;
 let turtleNetOnlineCount = 0;
+let tamaReplaying = false;
+let tamaLastTokensServed = null;
+let tamaLastPrebakeCount = null;
+let tamaLastPeerOnline = null;
+let tamaSeenDoneJobs = new Set();
 
 function escapeHtml(s) {
   return String(s == null ? '' : s)
@@ -181,6 +186,12 @@ async function fetchStatus() {
       ? wss.map(w => `<tr><td>${escapeHtml(w.workspace_id)}</td><td><code>${escapeHtml((w.page0_hash || '').slice(0, 10))}</code></td><td>${w.page0_tokens}</td><td>${escapeHtml(w.latest_page_id || '-')}</td></tr>`).join('')
       : '<tr><td colspan="4" style="color:var(--muted)">No workspaces initialized yet.</td></tr>';
   }
+  const pbf = s.prebaked_files || [];
+  if ($('prebakedFilesBody')) {
+    $('prebakedFilesBody').innerHTML = pbf.length
+      ? pbf.map(f => `<tr><td><code>${escapeHtml(f.path)}</code></td><td>${f.tokens || 0}</td><td><span class="badge green">${escapeHtml(f.status || 'Pinned in Page 0')}</span></td></tr>`).join('')
+      : '<tr><td colspan="3" style="color:var(--muted)">No pre-baked workspace files yet.</td></tr>';
+  }
 
   const cks = s.checkpoints || [];
   latestCkpt = cks.length ? cks[0].name : '';
@@ -200,6 +211,7 @@ async function fetchStatus() {
 
   if (s.vault) renderVaultStatus(s.vault);
   if (s.support_url && $('supportLink')) $('supportLink').href = s.support_url;
+  if (typeof window.tamaOnStatus === 'function') window.tamaOnStatus(s);
 }
 
 async function fetchPages() {
@@ -238,13 +250,13 @@ function connectPhaseSSE() {
       if ($('phasePill')) $('phasePill').textContent = 'Phase: ' + phase;
       const tps = d.tokens_per_sec ? d.tokens_per_sec.toFixed(1) : '0.0';
       if ($('speedSub')) $('speedSub').textContent = `SSE Speedometer: ${phase} (${tps} tok/s)`;
-      if (typeof window.setMatrixThinking === 'function') {
-        const low = phase.toLowerCase();
-        if (low === 'thinking' || low === 'inspiring' || low === 'planning') {
-          window.setMatrixThinking(true, phase);
-        } else if (low === 'idle' || low === 'writing' || low === 'aborted' || low === 'sleeping') {
-          window.setMatrixThinking(false);
-        }
+      const low = phase.toLowerCase();
+      if (low === 'thinking' || low === 'inspiring' || low === 'planning') {
+        if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(true, phase);
+        if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(true);
+      } else if (low === 'idle' || low === 'writing' || low === 'aborted' || low === 'sleeping') {
+        if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+        if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
       }
     } catch (_) {}
   };
@@ -894,8 +906,19 @@ async function triggerNudge() {
 }
 
 async function prebake() {
-  await fetch('/v1/pages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'prebake' }) });
+  const r = await fetch('/v1/pages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'prebake' }) });
+  if (r.ok) {
+    try {
+      const d = await r.json();
+      if (Array.isArray(d.prebaked_files) && $('prebakedFilesBody')) {
+        $('prebakedFilesBody').innerHTML = d.prebaked_files.length
+          ? d.prebaked_files.map(f => `<tr><td><code>${escapeHtml(f.path)}</code></td><td>${f.tokens || 0}</td><td><span class="badge green">${escapeHtml(f.status || 'Pinned in Page 0')}</span></td></tr>`).join('')
+          : '<tr><td colspan="3" style="color:var(--muted)">No pre-baked workspace files yet.</td></tr>';
+      }
+    } catch (_) {}
+  }
   toast('Workspace pre-baked.');
+  if (typeof window.tamaOnPrebake === 'function') window.tamaOnPrebake();
   fetchPages();
 }
 
@@ -1067,6 +1090,7 @@ async function sendInspirerMsg() {
   if (typeof window.setMatrixThinking === 'function') {
     window.setMatrixThinking(true, text);
   }
+  if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(true);
   try {
     const payload = {
       repo,
@@ -1087,6 +1111,9 @@ async function sendInspirerMsg() {
     const d = await r.json();
     inspirerMessages.push({ role: 'assistant', content: d.reply || '(empty response)' });
     renderInspirerChat();
+    if (typeof window.tamaAwardXP === 'function') {
+      window.tamaAwardXP(d.master_prompt ? 20 : 10, d.master_prompt ? 'Prompt architected! +20 XP!' : 'Brainstormed with Page! +10 XP!');
+    }
     if (d.master_prompt) {
       lastMasterPrompt = d.master_prompt;
       if ($('inspirerActions')) $('inspirerActions').style.display = 'flex';
@@ -1098,6 +1125,7 @@ async function sendInspirerMsg() {
     if (typeof window.setMatrixThinking === 'function') {
       window.setMatrixThinking(false);
     }
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
   }
 }
 
@@ -1141,7 +1169,9 @@ async function restoreCoderLastRun() {
     };
     if (Array.isArray(d.events) && d.events.length) {
       clearCoderFeed(false);
+      tamaReplaying = true;
       for (const ev of d.events) handleCoderEvent(ev);
+      tamaReplaying = false;
     }
     if (Array.isArray(d.jobs) && d.jobs.length) {
       coderJobs = d.jobs;
@@ -1232,6 +1262,7 @@ async function stopCoderRun() {
   if ($('coderRunBtn')) $('coderRunBtn').disabled = false;
   if ($('coderStopBtn')) $('coderStopBtn').disabled = true;
   if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+  if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
 }
 
 async function startCoderRun() {
@@ -1242,6 +1273,7 @@ async function startCoderRun() {
   const target_node = ($('coderTargetNode') && $('coderTargetNode').value) || 'local';
 
   clearCoderFeed(false);
+  tamaSeenDoneJobs = new Set();
   coderTraceMeta = { repo, model, prompt, startedAt: new Date().toISOString() };
   $('coderRunBtn').disabled = true;
   $('coderStopBtn').disabled = false;
@@ -1287,6 +1319,7 @@ async function startCoderRun() {
     $('coderRunBtn').disabled = false;
     $('coderStopBtn').disabled = true;
     if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
   }
 }
 
@@ -1302,6 +1335,7 @@ function handleCoderEvent(ev) {
     coderCurTextEl = null;
     coderStepStart = Date.now();
     if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
   } else if (ev.type === 'job_plan') {
     coderJobs = Array.isArray(ev.jobs) ? ev.jobs : [];
     renderJobQueue(coderJobs, 'coderJobSlider');
@@ -1310,10 +1344,17 @@ function handleCoderEvent(ev) {
     if (idx >= 0) coderJobs[idx] = ev.job;
     else coderJobs.push(ev.job);
     renderJobQueue(coderJobs, 'coderJobSlider');
+    if (!tamaReplaying && (ev.job.status || '').toLowerCase() === 'done' && !tamaSeenDoneJobs.has(ev.job.id)) {
+      tamaSeenDoneJobs.add(ev.job.id);
+      if (typeof window.tamaAwardXP === 'function') {
+        window.tamaAwardXP(15, `Job ${ev.job.id} done! +15 XP!`);
+      }
+    }
   } else if (ev.type === 'think') {
     if (typeof window.setMatrixThinking === 'function') {
       window.setMatrixThinking(true, ev.delta || '');
     }
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(true);
     if (!coderCurThinkEl) {
       const card = appendCoderCard(`
         <details open style="font-size:12px;">
@@ -1331,6 +1372,7 @@ function handleCoderEvent(ev) {
     coderCurThinkEl.parentElement.querySelector('summary').textContent = `💭 Thought ${sec}s${tps} (Step ${ev.step || 1})`;
   } else if (ev.type === 'text') {
     if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
     if (!coderCurTextEl) {
       const card = appendCoderCard(`<div class="coder-text-body" style="white-space:pre-wrap;font-size:13px;line-height:1.45;"></div>`);
       coderCurTextEl = card.querySelector('.coder-text-body');
@@ -1338,6 +1380,7 @@ function handleCoderEvent(ev) {
     coderCurTextEl.textContent += ev.delta || '';
   } else if (ev.type === 'tool_start') {
     if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
     coderCurThinkEl = null;
     coderCurTextEl = null;
     const icons = { scan_file: '🔍', read_lines: '📄', replace_lines: '📝', patch_file: '✏️', run_cmd: '⚡' };
@@ -1378,6 +1421,8 @@ function handleCoderEvent(ev) {
     }
   } else if (ev.type === 'done') {
     if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
+    if (!tamaReplaying && typeof window.tamaOnCoderDone === 'function') window.tamaOnCoderDone(ev);
     if (pill) {
       pill.textContent = '✓ Finished (' + (ev.reason || 'done') + ')';
       pill.style.color = 'var(--good)';
@@ -1385,6 +1430,7 @@ function handleCoderEvent(ev) {
     if (typeof refreshRepoDiff === 'function') refreshRepoDiff();
   } else if (ev.type === 'error') {
     if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
+    if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
     if (pill) {
       pill.textContent = '✗ Error';
       pill.style.color = 'var(--bad)';
@@ -1462,6 +1508,10 @@ async function loadTurtleNetPeers() {
     const d = await r.json();
     const peers = Array.isArray(d.peers) ? d.peers : [];
     turtleNetOnlineCount = d.online_count || 0;
+    if (tamaLastPeerOnline !== null && turtleNetOnlineCount > tamaLastPeerOnline && typeof window.tamaAwardXP === 'function') {
+      window.tamaAwardXP(15, `TurtleNet peer joined (${turtleNetOnlineCount} online)! +15 XP!`);
+    }
+    tamaLastPeerOnline = turtleNetOnlineCount;
     if ($('nodePill')) $('nodePill').textContent = `Node: local (${turtleNetOnlineCount} online)`;
     if ($('tnOnlineBadge')) $('tnOnlineBadge').textContent = `${turtleNetOnlineCount} / ${peers.length} online`;
     if ($('tnPeersBody')) {
@@ -1489,6 +1539,387 @@ async function loadTurtleNetPeers() {
   } catch (_) {}
 }
 
+/* ==================== PAGE TAMAGOTCHI TERRARIUM ==================== */
+
+const TAMA_KEY = 'page_tamagotchi_v1';
+let tamaState = {
+  fuel: 78,
+  energy: 88,
+  happiness: 80,
+  xp: 0,
+  napping: false,
+  speech: 'Ready to page KV into 8GB VRAM!',
+  lastTick: Date.now()
+};
+let tamaThinking = false;
+let tamaGpuSleeping = false;
+let tamaGpuBusy = false;
+let tamaSpeechLockUntil = 0;
+let tamaHappyUntil = 0;
+let tamaYawnUntil = 0;
+let tamaTurtle = { x: 96, vx: 0.35, dir: 1, step: 0 };
+let tamaLeaf = null;
+let tamaBall = null;
+let tamaParticles = [];
+let tamaRaf = 0;
+
+function tamaClamp(v) { return Math.max(0, Math.min(100, v)); }
+function tamaLevel() { return Math.max(1, Math.floor((tamaState.xp || 0) / 50) + 1); }
+function tamaStageName(lvl) {
+  if (lvl >= 20) return `Lv.${lvl} Enlightened 1-Bit Sage`;
+  if (lvl >= 10) return `Lv.${lvl} Page Architect`;
+  if (lvl >= 5) return `Lv.${lvl} Bonsai Shell`;
+  return `Lv.${lvl} Hatchling`;
+}
+
+function tamaLoadState() {
+  try {
+    const raw = localStorage.getItem(TAMA_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        tamaState = Object.assign(tamaState, parsed);
+      }
+    }
+  } catch (_) {}
+  const mins = Math.max(0, Math.min(240, (Date.now() - (tamaState.lastTick || Date.now())) / 60000));
+  if (mins > 0.5) {
+    tamaState.fuel = tamaClamp(tamaState.fuel - mins * 0.25);
+    if (tamaState.napping) tamaState.energy = tamaClamp(tamaState.energy + mins * 0.8);
+    tamaState.lastTick = Date.now();
+  }
+}
+
+function tamaSaveState() {
+  tamaState.lastTick = Date.now();
+  try { localStorage.setItem(TAMA_KEY, JSON.stringify(tamaState)); } catch (_) {}
+}
+
+function tamaSay(msg, lockMs = 0) {
+  tamaState.speech = msg;
+  if (lockMs > 0) tamaSpeechLockUntil = Date.now() + lockMs;
+  if ($('tamaSpeech')) $('tamaSpeech').textContent = msg;
+  tamaSaveState();
+}
+
+function tamaRenderUI() {
+  const lvl = tamaLevel();
+  const xpPct = Math.round(((tamaState.xp || 0) % 50) / 50 * 100);
+  const f = Math.round(tamaClamp(tamaState.fuel));
+  const e = Math.round(tamaClamp(tamaState.energy));
+  if ($('tamaStageBadge')) $('tamaStageBadge').textContent = tamaStageName(lvl);
+  if ($('tamaFuelBar')) $('tamaFuelBar').style.width = f + '%';
+  if ($('tamaFuelVal')) $('tamaFuelVal').textContent = f;
+  if ($('tamaEnergyBar')) $('tamaEnergyBar').style.width = e + '%';
+  if ($('tamaEnergyVal')) $('tamaEnergyVal').textContent = e;
+  if ($('tamaXpBar')) $('tamaXpBar').style.width = xpPct + '%';
+  if ($('tamaXpVal')) $('tamaXpVal').textContent = tamaState.xp || 0;
+  if ($('tamaSpeech')) $('tamaSpeech').textContent = tamaState.speech || '';
+  if ($('tamaNapBtn')) $('tamaNapBtn').textContent = tamaState.napping ? '☀️ Wake' : '💤 Nap / Wake';
+  const banner = $('pageTamaBanner');
+  if (banner) banner.classList.toggle('thinking', tamaThinking);
+}
+
+function tamaSpawnParticles(x, y, kind, count = 4) {
+  for (let i = 0; i < count; i++) {
+    tamaParticles.push({
+      x: x + (Math.random() - 0.5) * 18,
+      y: y + (Math.random() - 0.5) * 8,
+      vx: (Math.random() - 0.5) * 0.45,
+      vy: -0.35 - Math.random() * 0.4,
+      life: 1.0,
+      kind
+    });
+  }
+}
+
+function tamaFeedLeaf(msg = 'Nom nom! Glowing KV leaf (+25 Fuel)!') {
+  tamaState.napping = false;
+  tamaState.fuel = tamaClamp(tamaState.fuel + 25);
+  tamaState.happiness = tamaClamp(tamaState.happiness + 6);
+  tamaHappyUntil = Date.now() + 2600;
+  tamaLeaf = { x: Math.max(24, Math.min(196, tamaTurtle.x + tamaTurtle.dir * 38)), y: 12, vy: 1.1 };
+  tamaSpawnParticles(tamaLeaf.x, 42, 'leaf', 4);
+  tamaSay(msg, 6000);
+  tamaRenderUI();
+}
+
+function tamaTossBall() {
+  tamaState.napping = false;
+  tamaState.happiness = tamaClamp(tamaState.happiness + 12);
+  tamaState.energy = tamaClamp(tamaState.energy - 3);
+  tamaHappyUntil = Date.now() + 3000;
+  tamaBall = { x: tamaTurtle.x < 110 ? 195 : 24, y: 14, vx: tamaTurtle.x < 110 ? -2.2 : 2.2, vy: -1.4, life: 360 };
+  tamaSay('Zoom! Chasing the token ball!', 5000);
+  tamaRenderUI();
+}
+
+function tamaToggleNap() {
+  tamaState.napping = !tamaState.napping;
+  tamaSay(tamaState.napping ? 'Cozy shell nap... recharging!' : '*stretch* Wide awake and ready!', 5000);
+  tamaRenderUI();
+}
+
+function tamaAwardXP(amount, msg) {
+  const prevLvl = tamaLevel();
+  tamaState.xp = (tamaState.xp || 0) + Math.max(0, amount || 0);
+  const nextLvl = tamaLevel();
+  tamaSpawnParticles(tamaTurtle.x, 30, 'spark', 5);
+  const text = nextLvl > prevLvl ? `LEVEL UP! ${tamaStageName(nextLvl)}!` : (msg || `+${amount} XP!`);
+  tamaSay(text, 7000);
+  tamaRenderUI();
+}
+
+function tamaSetThinking(on) {
+  tamaThinking = !!on;
+  const banner = $('pageTamaBanner');
+  if (banner) banner.classList.toggle('thinking', tamaThinking);
+  if (tamaThinking && Date.now() > tamaSpeechLockUntil) {
+    tamaSay('Zen mode... actively <think>-ing ✨');
+  }
+}
+
+function tamaOnPrebake() {
+  tamaFeedLeaf('Yum! Page 0 pre-baked (+25 KV Fuel)!');
+}
+
+function tamaOnCoderDone(ev) {
+  tamaAwardXP(40, 'Coder finished! +40 XP!');
+  if ((ev && ev.steps >= 4) || coderJobs.length >= 2) {
+    tamaState.energy = tamaClamp(tamaState.energy - 8);
+    tamaYawnUntil = Date.now() + 3500;
+    tamaRenderUI();
+  }
+}
+
+function tamaOnStatus(s) {
+  tamaGpuSleeping = !!s.gpu_sleeping;
+  tamaGpuBusy = !!s.gpu_busy;
+  const ls = s.lifetime_stats || {};
+  if (tamaLastTokensServed !== null && (ls.tokens_served || 0) > tamaLastTokensServed) {
+    tamaState.fuel = tamaClamp(tamaState.fuel + 6);
+    tamaSaveState();
+  }
+  tamaLastTokensServed = ls.tokens_served || 0;
+  const pb = s.prebake_cache_warmed_pages || 0;
+  if (tamaLastPrebakeCount !== null && pb > tamaLastPrebakeCount) {
+    tamaFeedLeaf('Yum! Page 0 pre-baked (+25 KV Fuel)!');
+  }
+  tamaLastPrebakeCount = pb;
+  if (Date.now() > tamaSpeechLockUntil) {
+    if (tamaGpuSleeping) tamaSay('GPU is sleeping—recharging shell...');
+    else if (tamaThinking) tamaSay('Zen mode... actively <think>-ing ✨');
+    else if (tamaState.fuel < 20) tamaSay('Getting hungry... feed a KV leaf or pre-bake!');
+    else if (tamaGpuBusy) tamaSay('Streaming tokens cleanly inside VRAM!');
+  }
+  tamaRenderUI();
+}
+
+function tamaDrawScene(now) {
+  const canvas = $('pageTamaCanvas');
+  if (!canvas) { tamaRaf = requestAnimationFrame(tamaDrawScene); return; }
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const asleep = tamaState.napping || tamaGpuSleeping;
+  const lvl = tamaLevel();
+
+  // Terrarium background + mossy floor
+  ctx.fillStyle = '#07110e';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#0e1f18';
+  ctx.fillRect(0, 38, W, 20);
+  ctx.fillStyle = '#143326';
+  ctx.fillRect(0, 44, W, 14);
+  ctx.fillStyle = '#23593f';
+  for (let i = 0; i < W; i += 10) {
+    ctx.fillRect(i, 44 + ((i / 10) % 2), 6, 3);
+  }
+  // Subtle pebbles & moss tufts
+  ctx.fillStyle = '#2d6a4f';
+  ctx.fillRect(18, 41, 4, 3); ctx.fillRect(68, 42, 6, 2); ctx.fillRect(156, 41, 4, 3); ctx.fillRect(198, 42, 4, 2);
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(42, 50, 8, 4); ctx.fillRect(128, 51, 10, 4); ctx.fillRect(182, 49, 6, 4);
+  // Firefly shimmer
+  ctx.fillStyle = `rgba(125,211,252,${0.2 + 0.25 * Math.sin(now * 0.004)})`;
+  ctx.fillRect(30, 12 + Math.round(Math.sin(now * 0.002) * 3), 2, 2);
+  ctx.fillRect(178, 16 + Math.round(Math.cos(now * 0.0025) * 3), 2, 2);
+
+  // Update turtle movement
+  if (!asleep) {
+    let targetX = null;
+    if (tamaBall) targetX = tamaBall.x;
+    else if (tamaLeaf) targetX = tamaLeaf.x;
+    if (targetX !== null) {
+      const dx = targetX - tamaTurtle.x;
+      tamaTurtle.dir = dx >= 0 ? 1 : -1;
+      if (Math.abs(dx) > 4) tamaTurtle.x += tamaTurtle.dir * 1.15;
+    } else {
+      tamaTurtle.x += tamaTurtle.vx;
+      if (tamaTurtle.x < 22) { tamaTurtle.x = 22; tamaTurtle.vx = 0.35; tamaTurtle.dir = 1; }
+      if (tamaTurtle.x > 198) { tamaTurtle.x = 198; tamaTurtle.vx = -0.35; tamaTurtle.dir = -1; }
+    }
+    tamaTurtle.step += 0.14;
+  }
+
+  const tx = Math.round(tamaTurtle.x);
+  const ty = asleep ? 39 : 37 - Math.abs(Math.round(Math.sin(tamaTurtle.step) * 1.2));
+
+  // Zen Aura when thinking
+  if (tamaThinking) {
+    const r = 18 + Math.sin(now * 0.008) * 3;
+    const grad = ctx.createRadialGradient(tx, ty - 2, 2, tx, ty - 2, r + 8);
+    grad.addColorStop(0, 'rgba(250,204,21,0.38)');
+    grad.addColorStop(0.55, 'rgba(56,189,248,0.28)');
+    grad.addColorStop(1, 'rgba(56,189,248,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(tx, ty - 2, r + 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fde047';
+    const sx = tx + Math.round(Math.cos(now * 0.006) * 18);
+    const sy = ty - 6 + Math.round(Math.sin(now * 0.006) * 10);
+    ctx.fillRect(sx, sy, 2, 2);
+    ctx.fillRect(tx * 2 - sx, ty - 12 - (sy - ty), 2, 2);
+  }
+
+  // Draw pixel-art turtle Page
+  const shellMain = lvl >= 20 ? '#eab308' : (lvl >= 10 ? '#06b6d4' : (lvl >= 5 ? '#10b981' : '#2ea043'));
+  const shellDark = lvl >= 20 ? '#854d0e' : (lvl >= 10 ? '#0e7490' : '#166534');
+  // Legs
+  if (!asleep) {
+    const stride = Math.round(Math.sin(tamaTurtle.step * 2) * 2);
+    ctx.fillStyle = '#4ade80';
+    ctx.fillRect(tx - 9 + stride, ty + 6, 4, 4);
+    ctx.fillRect(tx + 5 - stride, ty + 6, 4, 4);
+    // Tail
+    ctx.fillRect(tx - tamaTurtle.dir * 13, ty + 3, 3, 2);
+  }
+  // Shell
+  ctx.fillStyle = shellDark;
+  ctx.fillRect(tx - 11, ty - 1, 22, 8);
+  ctx.fillRect(tx - 8, ty - 5, 16, 4);
+  ctx.fillStyle = shellMain;
+  ctx.fillRect(tx - 9, ty, 18, 5);
+  ctx.fillRect(tx - 6, ty - 4, 12, 4);
+  ctx.fillStyle = '#bbf7d0';
+  ctx.fillRect(tx - 4, ty - 2, 3, 2);
+  ctx.fillRect(tx + 2, ty, 3, 2);
+  // Bonsai sprout for Lv.5+
+  if (lvl >= 5) {
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(tx - 1, ty - 8, 2, 3);
+    ctx.fillStyle = '#4ade80';
+    ctx.fillRect(tx - 3, ty - 10, 6, 2);
+  }
+  // Head
+  if (!asleep) {
+    const hx = tx + tamaTurtle.dir * 11;
+    ctx.fillStyle = '#4ade80';
+    ctx.fillRect(hx - 3, ty - 3, 7, 6);
+    ctx.fillStyle = '#0d1117';
+    if (Date.now() < tamaHappyUntil) {
+      ctx.fillRect(hx + (tamaTurtle.dir > 0 ? 1 : -2), ty - 1, 2, 1);
+    } else if (Date.now() < tamaYawnUntil) {
+      ctx.fillRect(hx + (tamaTurtle.dir > 0 ? 1 : -2), ty + 1, 2, 2);
+    } else {
+      ctx.fillRect(hx + (tamaTurtle.dir > 0 ? 1 : -2), ty - 2, 2, 2);
+    }
+  } else {
+    // Floating Zzz
+    ctx.fillStyle = '#93c5fd';
+    ctx.font = 'bold 9px monospace';
+    const zOff = (now * 0.015) % 14;
+    ctx.fillText('z', tx + 8, ty - 6 - zOff);
+  }
+
+  // Leaf physics
+  if (tamaLeaf) {
+    if (tamaLeaf.y < 41) tamaLeaf.y += tamaLeaf.vy;
+    ctx.fillStyle = '#4ade80';
+    ctx.fillRect(Math.round(tamaLeaf.x) - 4, Math.round(tamaLeaf.y) - 2, 8, 4);
+    ctx.fillStyle = '#bbf7d0';
+    ctx.fillRect(Math.round(tamaLeaf.x) - 1, Math.round(tamaLeaf.y) - 1, 3, 2);
+    if (Math.abs(tamaLeaf.x - tamaTurtle.x) < 14 && tamaLeaf.y >= 38) {
+      tamaSpawnParticles(tamaLeaf.x, 40, 'spark', 6);
+      tamaLeaf = null;
+    }
+  }
+
+  // Ball physics
+  if (tamaBall) {
+    tamaBall.x += tamaBall.vx;
+    tamaBall.y += tamaBall.vy;
+    tamaBall.vy += 0.16;
+    if (tamaBall.y > 42) { tamaBall.y = 42; tamaBall.vy *= -0.68; tamaBall.vx *= 0.96; }
+    if (tamaBall.x < 8 || tamaBall.x > W - 8) { tamaBall.vx *= -0.85; tamaBall.x = Math.max(8, Math.min(W - 8, tamaBall.x)); }
+    if (Math.abs(tamaBall.x - tamaTurtle.x) < 13 && Math.abs(tamaBall.y - ty) < 12) {
+      tamaBall.vx = tamaTurtle.dir * 2.1;
+      tamaBall.vy = -2.0;
+      tamaSpawnParticles(tamaBall.x, tamaBall.y, 'heart', 2);
+    }
+    ctx.fillStyle = '#facc15';
+    ctx.beginPath();
+    ctx.arc(tamaBall.x, tamaBall.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+    tamaBall.life--;
+    if (tamaBall.life <= 0) tamaBall = null;
+  }
+
+  // Particles
+  tamaParticles = tamaParticles.filter(p => {
+    p.x += p.vx; p.y += p.vy; p.life -= 0.025;
+    if (p.life <= 0) return false;
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.kind === 'heart' ? '#fb7185' : (p.kind === 'leaf' ? '#4ade80' : '#38bdf8');
+    ctx.fillRect(Math.round(p.x), Math.round(p.y), 3, 3);
+    ctx.globalAlpha = 1;
+    return true;
+  });
+
+  tamaRaf = requestAnimationFrame(tamaDrawScene);
+}
+
+function initPageTamagotchi() {
+  tamaLoadState();
+  tamaRenderUI();
+  const canvas = $('pageTamaCanvas');
+  if (canvas) {
+    canvas.addEventListener('click', () => {
+      tamaState.napping = false;
+      tamaState.happiness = tamaClamp(tamaState.happiness + 10);
+      tamaState.xp = (tamaState.xp || 0) + 2;
+      tamaHappyUntil = Date.now() + 2600;
+      tamaSpawnParticles(tamaTurtle.x, 28, 'heart', 4);
+      tamaSay('*happy chirp* Thanks for the scritches! (+2 XP)', 4500);
+      tamaRenderUI();
+    });
+  }
+  setInterval(() => {
+    if (tamaState.napping || tamaGpuSleeping) {
+      tamaState.energy = tamaClamp(tamaState.energy + 3);
+      tamaState.fuel = tamaClamp(tamaState.fuel - 0.3);
+    } else if (tamaGpuBusy || tamaThinking) {
+      tamaState.energy = tamaClamp(tamaState.energy - 0.6);
+      tamaState.fuel = tamaClamp(tamaState.fuel - 0.8);
+    } else {
+      tamaState.fuel = tamaClamp(tamaState.fuel - 0.5);
+      tamaState.energy = tamaClamp(tamaState.energy + 0.5);
+    }
+    tamaSaveState();
+    tamaRenderUI();
+  }, 15000);
+  if (!tamaRaf) tamaRaf = requestAnimationFrame(tamaDrawScene);
+}
+
+window.tamaFeedLeaf = tamaFeedLeaf;
+window.tamaTossBall = tamaTossBall;
+window.tamaToggleNap = tamaToggleNap;
+window.tamaAwardXP = tamaAwardXP;
+window.tamaSetThinking = tamaSetThinking;
+window.tamaOnPrebake = tamaOnPrebake;
+window.tamaOnCoderDone = tamaOnCoderDone;
+window.tamaOnStatus = tamaOnStatus;
+
 /* ==================== BOOTSTRAP ==================== */
 
 function refreshAll() {
@@ -1497,6 +1928,7 @@ function refreshAll() {
 }
 
 syncHotPlugBadge();
+initPageTamagotchi();
 initCoderPromptDraft();
 loadConfig();
 loadBlockStudio();
