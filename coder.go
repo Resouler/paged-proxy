@@ -171,10 +171,11 @@ func (s *ProxyServer) handleCoderClear(w http.ResponseWriter, r *http.Request) {
 }
 
 type coderRunReq struct {
-	Repo     string `json:"repo"`
-	Prompt   string `json:"prompt"`
-	Model    string `json:"model"`
-	MaxSteps *int   `json:"max_steps,omitempty"`
+	Repo       string `json:"repo"`
+	Prompt     string `json:"prompt"`
+	Model      string `json:"model"`
+	MaxSteps   *int   `json:"max_steps,omitempty"`
+	TargetNode string `json:"target_node,omitempty"`
 }
 
 func emitCoderEvent(w http.ResponseWriter, flusher http.Flusher, eventType string, payload map[string]interface{}) {
@@ -224,6 +225,62 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.cfgStore.Get()
+	targetNode := strings.TrimRight(strings.TrimSpace(req.TargetNode), "/")
+	if targetNode != "" && !strings.EqualFold(targetNode, "local") {
+		if !strings.HasPrefix(targetNode, "http://") && !strings.HasPrefix(targetNode, "https://") {
+			http.Error(w, "invalid target_node URL", http.StatusBadRequest)
+			return
+		}
+		fwdReq := req
+		fwdReq.TargetNode = "local"
+		fwdBody, _ := json.Marshal(fwdReq)
+		hdrTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+		if hdrTimeout <= 0 {
+			hdrTimeout = 300 * time.Second
+		}
+		client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: hdrTimeout}}
+		httpReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetNode+"/v1/coder/run", bytes.NewReader(fwdBody))
+		if reqErr != nil {
+			http.Error(w, reqErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if tok := strings.TrimSpace(cfg.TurtleNetToken); tok != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, doErr := client.Do(httpReq)
+		if doErr != nil {
+			http.Error(w, "remote peer error: "+doErr.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			http.Error(w, fmt.Sprintf("remote peer HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody))), resp.StatusCode)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		flusher, _ := w.(http.Flusher)
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, rErr := reader.ReadString('\n')
+			if len(line) > 0 {
+				_, _ = io.WriteString(w, line)
+				if flusher != nil && strings.TrimSpace(line) == "" {
+					flusher.Flush()
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
 	if strings.TrimSpace(req.Repo) == "" {
 		http.Error(w, "repo required", http.StatusBadRequest)
 		return
@@ -1647,6 +1704,8 @@ type coderInspireReq struct {
 	Purpose        string            `json:"purpose"`
 	LastRunSummary string            `json:"last_run_summary"`
 	Messages       []coderInspireMsg `json:"messages"`
+	SystemPrompt   string            `json:"system_prompt,omitempty"`
+	Temperature    *float64          `json:"temperature,omitempty"`
 }
 
 var (
@@ -1672,6 +1731,37 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		targetNode = "local"
 	}
 	cfg := s.cfgStore.Get()
+	if !strings.EqualFold(targetNode, "local") && (strings.HasPrefix(targetNode, "http://") || strings.HasPrefix(targetNode, "https://")) {
+		peerURL := strings.TrimRight(targetNode, "/")
+		fwdReq := req
+		fwdReq.TargetNode = "local"
+		fwdBody, _ := json.Marshal(fwdReq)
+		timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+		if timeout <= 0 {
+			timeout = 180 * time.Second
+		}
+		client := &http.Client{Timeout: timeout}
+		httpReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, peerURL+"/v1/coder/inspire", bytes.NewReader(fwdBody))
+		if reqErr != nil {
+			http.Error(w, reqErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if tok := strings.TrimSpace(cfg.TurtleNetToken); tok != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, doErr := client.Do(httpReq)
+		if doErr != nil {
+			http.Error(w, "remote peer error: "+doErr.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		return
+	}
 	routeKey := req.Model
 	if targetNode != "local" {
 		routeKey = targetNode
@@ -1747,6 +1837,9 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		}
 		sysPrompt = ctxBuf.String()
 	}
+	if override := strings.TrimSpace(req.SystemPrompt); override != "" {
+		sysPrompt = override
+	}
 
 	msgs := make([]map[string]string, 0, len(req.Messages)+1)
 	msgs = append(msgs, map[string]string{"role": "system", "content": sysPrompt})
@@ -1765,11 +1858,20 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 	if maxTokens <= 0 {
 		maxTokens = 4096
 	}
+	temp := 0.35
+	if req.Temperature != nil {
+		temp = *req.Temperature
+		if temp < 0 {
+			temp = 0
+		} else if temp > 2 {
+			temp = 2
+		}
+	}
 	body, _ := json.Marshal(map[string]interface{}{
 		"model":       req.Model,
 		"messages":    msgs,
 		"max_tokens":  maxTokens,
-		"temperature": 0.35,
+		"temperature": temp,
 		"stream":      false,
 	})
 	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second

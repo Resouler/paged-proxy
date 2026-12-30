@@ -83,9 +83,43 @@ h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--fg); }
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+  align-items: center;
   margin-bottom: 14px;
   border-bottom: 1px solid var(--border);
   padding-bottom: 8px;
+}
+
+.tab-action-banner {
+  margin-left: auto;
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  white-space: nowrap;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-action-banner.--ok {
+  border-color: rgba(63,185,80,0.85);
+  color: #56d364;
+  background: rgba(63,185,80,0.14);
+  box-shadow: 0 0 14px rgba(63,185,80,0.32);
+}
+.tab-action-banner.--accent {
+  border-color: rgba(56,189,248,0.85);
+  color: #7dd3fc;
+  background: rgba(56,189,248,0.14);
+  box-shadow: 0 0 14px rgba(56,189,248,0.32);
+}
+.tab-action-banner.--bad {
+  border-color: rgba(248,81,73,0.85);
+  color: #ffa198;
+  background: rgba(248,81,73,0.14);
+  box-shadow: 0 0 14px rgba(248,81,73,0.32);
 }
 
 .tab-btn {
@@ -135,6 +169,21 @@ h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--fg); }
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
   gap: 12px;
   margin-bottom: 14px;
+  align-items: stretch;
+}
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+  align-items: stretch;
+}
+.grid-4 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+  align-items: stretch;
 }
 
 .card {
@@ -143,6 +192,30 @@ h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--fg); }
   border-radius: 8px;
   padding: 14px;
   margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hood-drawer {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--card2);
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+.hood-drawer > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+}
+.hood-drawer[open] {
+  border-color: rgba(56,189,248,0.45);
+  box-shadow: 0 0 16px rgba(56,189,248,0.14), inset 0 1px 0 rgba(52,211,153,0.45);
+}
+.hood-drawer[open] > summary {
+  border-bottom: 1px solid rgba(56,189,248,0.28);
+  padding-bottom: 8px;
+  margin-bottom: 10px;
 }
 
 .label {

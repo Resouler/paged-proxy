@@ -12,6 +12,9 @@
       <select id="coderRepoSelect" style="max-width:220px;">
         <option value="paged-proxy">paged-proxy</option>
       </select>
+      <select id="coderTargetNode" title="Target TurtleNet Node" style="max-width:210px;">
+        <option value="local">local</option>
+      </select>
       <input id="coderModelInput" type="text" value="bonsai" placeholder="Model ID (e.g. bonsai)" style="max-width:160px;" />
       <input id="coderMaxSteps" type="number" value="60" min="0" title="Max steps (0 = unlimited)" style="max-width:95px;" />
       <button class="primary" id="coderRunBtn" onclick="startCoderRun()">▶ Run Task</button>
@@ -23,7 +26,7 @@
     <div id="coderJobSlider" class="row" style="display:none;"></div>
     <div id="coderJobDetail" class="sub" style="display:none;margin:0 0 8px 0;padding:8px 10px;background:var(--card2);border:1px solid var(--border);border-radius:6px;"></div>
 
-    <details id="coderInspirerBox" open style="margin-bottom:10px;border:1px solid var(--border);border-radius:6px;padding:8px 10px;background:var(--card2);">
+    <details id="coderInspirerBox" class="hood-drawer" open style="margin-bottom:10px;">
       <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--fg);">✨ Prompt Architect — Ask Page</summary>
       <div id="inspirerChatLog" style="min-height:190px;max-height:360px;"></div>
       <div class="row" style="margin-top:8px;">
@@ -36,12 +39,24 @@
         <button class="primary" onclick="loadMasterPrompt(false)">⬇ Load into Master Prompt</button>
         <button class="good" onclick="loadMasterPrompt(true)">⚡ Load &amp; Run Now</button>
       </div>
+      <details id="architectUnderHood" class="hood-drawer" style="margin-top:8px;">
+        <summary style="color:var(--muted);">⚙️ Architect Under the Hood — System Prompt &amp; Temperature</summary>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div class="row">
+            <label class="sub" style="margin:0;">Temperature: <input id="architectTemp" type="number" step="0.05" min="0" max="2" value="0.35" style="width:75px;" /></label>
+          </div>
+          <div>
+            <div class="label" style="margin-bottom:4px;">System Prompt Override (blank = default Page Architect prompt)</div>
+            <textarea id="architectSysPrompt" rows="3" style="min-height:76px;" placeholder="Leave blank to use the built-in Page Prompt Architect system prompt..."></textarea>
+          </div>
+        </div>
+      </details>
     </details>
 
     <textarea id="coderPromptInput" rows="7" style="min-height:210px;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
   </div>
 
-  <details id="coderUnderHood" class="card" style="padding:10px 12px;">
+  <details id="coderUnderHood" class="card hood-drawer" style="padding:10px 12px;">
     <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--muted);">⚙️ Under the Hood — 2-Tier Coder Prompt &amp; Engine Tuning</summary>
     <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
       <div class="row">

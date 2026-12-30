@@ -32,6 +32,8 @@ var embeddedDashboardHTML string
 //go:embed ui/*
 var embeddedUIFS embed.FS
 
+var proxyStartTime = time.Now()
+
 type OracleQuota struct {
 	Date string `json:"date"`
 	Used int    `json:"used"`
@@ -268,7 +270,11 @@ func (s *ProxyServer) Routes() http.Handler {
 	mux.HandleFunc("/v1/alerts/test", s.alerts.HandleTestAlert)
 	mux.HandleFunc("/v1/debug-bundle", s.handleDebugBundle)
 	mux.HandleFunc("/nudge", s.handleNudge)
-	return mux
+	mux.HandleFunc("/v1/turtlenet/ping", s.handleTurtleNetPing)
+	mux.HandleFunc("/v1/turtlenet/announce", s.handleTurtleNetAnnounce)
+	mux.HandleFunc("/v1/turtlenet/peers", s.handleTurtleNetPeers)
+	mux.HandleFunc("/v1/turtlenet/config", s.handleTurtleNetConfig)
+	return s.wrapTurtleNetSandbox(mux)
 }
 
 func (s *ProxyServer) StartIdlePrebaker(ctx context.Context) {
@@ -386,7 +392,7 @@ func (s *ProxyServer) buildStatusMap() map[string]interface{} {
 	s.xrayMu.RUnlock()
 
 	return map[string]interface{}{
-		"uptime_seconds":               int(time.Since(s.startTime).Seconds()),
+		"uptime_seconds":               int64(time.Since(proxyStartTime).Seconds()),
 		"active_mode":                  s.activeMode.Load(),
 		"live_phase":                   s.currentPhase.Load(),
 		"active_profile":               cfg.ActiveProfile,
@@ -1009,6 +1015,12 @@ func (s *ProxyServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if cfg.Security.TOTPSecret != "" {
 			cfg.Security.TOTPSecret = "[CONFIGURED]"
 		}
+		if cfg.TurtleNetGitHubToken != "" {
+			cfg.TurtleNetGitHubToken = "[CONFIGURED]"
+		}
+		if cfg.TurtleNetToken != "" {
+			cfg.TurtleNetToken = "[CONFIGURED]"
+		}
 		writeJSON(w, http.StatusOK, cfg)
 		return
 	}
@@ -1022,6 +1034,12 @@ func (s *ProxyServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if updated.Security.TOTPSecret == "[CONFIGURED]" {
 			updated.Security.TOTPSecret = cur.Security.TOTPSecret
 		}
+		if updated.TurtleNetGitHubToken == "[CONFIGURED]" {
+			updated.TurtleNetGitHubToken = cur.TurtleNetGitHubToken
+		}
+		if updated.TurtleNetToken == "[CONFIGURED]" {
+			updated.TurtleNetToken = cur.TurtleNetToken
+		}
 		if err := s.cfgStore.Save(updated); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -1029,6 +1047,12 @@ func (s *ProxyServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		saved := s.cfgStore.Get()
 		if saved.Security.TOTPSecret != "" {
 			saved.Security.TOTPSecret = "[CONFIGURED]"
+		}
+		if saved.TurtleNetGitHubToken != "" {
+			saved.TurtleNetGitHubToken = "[CONFIGURED]"
+		}
+		if saved.TurtleNetToken != "" {
+			saved.TurtleNetToken = "[CONFIGURED]"
 		}
 		writeJSON(w, http.StatusOK, saved)
 		return

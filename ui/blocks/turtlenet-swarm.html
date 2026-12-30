@@ -1,0 +1,61 @@
+<div class="blk-full" style="display:flex;flex-direction:column;gap:12px;">
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+      <div>
+        <h2>🌐 TurtleNet Swarm — GitHub Beacon Registry &amp; Direct Tailscale Mesh</h2>
+        <div class="sub" style="margin:0;">Private GitHub registry publishes self-owned node beacons (<code>turtlenet-peers.json</code>). Remote Tailscale peers (<code>100.64.0.0/10</code>) authenticated by shared bearer token are sandboxed strictly to <code>/v1/turtlenet/ping</code>, <code>/v1/coder/run</code>, <code>/v1/coder/inspire</code>, and <code>/v1/chat/completions</code>.</div>
+      </div>
+      <span id="tnOnlineBadge" class="badge gray">0 / 0 online</span>
+    </div>
+
+    <div class="row" style="margin-bottom:10px;">
+      <button class="primary" onclick="announceTurtleNetNode()">📡 Announce This Node to GitHub</button>
+      <button class="good" onclick="loadTurtleNetPeers()">🔍 Discover &amp; Probe Swarm</button>
+      <span id="tnStatusMsg" class="sub" style="margin:0;"></span>
+    </div>
+
+    <div class="grid-2" style="margin-bottom:0;">
+      <div class="card" style="background:var(--card2);">
+        <div class="label">GitHub Beacon Registry (Self-Owned Repo)</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <input id="tnGitHubRepo" type="text" placeholder="owner/repo (private beacon repo)" />
+          <input id="tnGitHubToken" type="password" placeholder="GitHub PAT (saved to Vault if unlocked, or env TURTLENET_GH_TOKEN)" />
+          <input id="tnSwarmToken" type="password" placeholder="Shared Swarm Bearer Token (TurtleNetToken)" />
+        </div>
+        <div class="sub">Secrets are redacted from <code>/v1/config</code> GET responses. Unlock Tab 5 Vault first to store your GitHub PAT encrypted as <code>TURTLENET_GH_TOKEN</code>.</div>
+      </div>
+
+      <div class="card" style="background:var(--card2);">
+        <div class="label">Manual Peer Overrides (One URL per line)</div>
+        <textarea id="tnManualPeers" rows="4" style="min-height:110px;" placeholder="http://100.x.y.z:8080&#10;http://gpu-rig.tailnet.ts.net:8080"></textarea>
+        <div class="row" style="margin-top:8px;">
+          <button class="primary" onclick="saveTurtleNetConfig()">Save Swarm Config</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">Discovered Swarm Peers (GitHub Beacon + Tailscale Status + Manual)</div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Hostname</th>
+            <th>URL</th>
+            <th>Source</th>
+            <th>Status</th>
+            <th>Latency</th>
+            <th>Active Model</th>
+            <th>GPU / VRAM</th>
+            <th>Uptime</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="tnPeersBody">
+          <tr><td colspan="9" style="color:var(--muted)">Click "Discover &amp; Probe Swarm" to query peers.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>

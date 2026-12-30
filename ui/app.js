@@ -19,6 +19,8 @@ let pendingTurtlePatch = null;
 
 let studioLayout = null;
 let studioSource = 'embedded';
+let tabBannerTimer = null;
+let turtleNetOnlineCount = 0;
 
 function escapeHtml(s) {
   return String(s == null ? '' : s)
@@ -36,6 +38,30 @@ function toast(msg) {
   setTimeout(() => {
     if (el.textContent === msg) el.textContent = '';
   }, 3500);
+}
+
+function showTabBanner(msg, kind = 'ok', ms = 4500) {
+  const el = $('tabActionBanner');
+  if (!el) return;
+  const cls = kind === 'bad' ? '--bad' : (kind === 'accent' ? '--accent' : '--ok');
+  el.className = 'tab-action-banner ' + cls;
+  el.textContent = msg;
+  el.style.display = 'inline-flex';
+  if (tabBannerTimer) clearTimeout(tabBannerTimer);
+  tabBannerTimer = setTimeout(() => {
+    el.style.display = 'none';
+    el.textContent = '';
+  }, ms);
+}
+
+function formatUptime(sec) {
+  const total = Math.max(0, Math.floor(Number(sec) || 0));
+  const days = Math.floor(total / 86400);
+  const hrs = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  if (days > 0) return `${days}d ${hrs}h`;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins}m`;
 }
 
 function getCookie(name) {
@@ -122,7 +148,8 @@ async function fetchStatus() {
     $('gpuPill').className = 'pill ' + (sleeping ? 'bad' : (s.gpu_busy ? 'busy' : 'idle'));
   }
   if ($('qPill')) $('qPill').textContent = 'Queue: ' + (s.queue_depth || 0);
-  if ($('nodePill')) $('nodePill').textContent = 'Node: ' + (s.active_node || 'local');
+  if ($('nodePill')) $('nodePill').textContent = `Node: ${s.active_node || 'local'} (${turtleNetOnlineCount} online)`;
+  if ($('uptimePill')) $('uptimePill').textContent = 'Uptime: ' + formatUptime(s.uptime_seconds);
   if ($('sleepBtn')) $('sleepBtn').textContent = sleeping ? 'Wake GPU' : 'Sleep GPU';
 
   const attMax = s.attention_window_tokens || 16384;
@@ -289,6 +316,10 @@ async function loadConfig() {
   if ($('cfgWorkspacesDir')) {
     $('cfgWorkspacesDir').value = currentCfg.workspaces_dir || 'workspaces';
   }
+  if ($('tnGitHubRepo')) $('tnGitHubRepo').value = currentCfg.turtlenet_github_repo || '';
+  if ($('tnGitHubToken')) $('tnGitHubToken').value = currentCfg.turtlenet_github_token || '';
+  if ($('tnSwarmToken')) $('tnSwarmToken').value = currentCfg.turtlenet_token || '';
+  if ($('tnManualPeers')) $('tnManualPeers').value = (currentCfg.turtlenet_peers || []).join('\n');
   populateCoderTuningFields(currentCfg);
   renderProfilesAndRoutes(currentCfg);
 }
@@ -698,6 +729,9 @@ function populateRepoDiff(d) {
   if (!d || typeof d !== 'object') return;
   if ($('repoBranchBadge')) $('repoBranchBadge').textContent = d.branch || '-';
   if ($('repoPathText')) $('repoPathText').textContent = d.path || '-';
+  if (d.remote_url && $('repoURLInput')) {
+    $('repoURLInput').value = d.remote_url;
+  }
   const statusLines = String(d.status || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   if ($('repoChangedFilesBadge')) {
     $('repoChangedFilesBadge').textContent = `${statusLines.length} ${statusLines.length === 1 ? 'file' : 'files'} changed`;
@@ -710,6 +744,7 @@ function populateRepoDiff(d) {
   }
   if ($('repoPrettyDiff')) {
     const parts = [];
+    if (d.error) parts.push('Error:\n' + d.error);
     if (statusLines.length) parts.push('Changed files:\n' + statusLines.join('\n'));
     if (d.diff) parts.push(d.diff);
     if (findings.length) parts.push('Secret findings:\n' + JSON.stringify(findings, null, 2));
@@ -723,9 +758,18 @@ async function importRepo() {
   if (!repo_url) return;
   const r = await fetch('/v1/projects/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo_url, use_fork: $('repoForkChk').checked }) });
   const txt = await r.text();
-  try { populateRepoDiff(JSON.parse(txt)); } catch (_) { if ($('repoDiffOut')) $('repoDiffOut').textContent = txt; }
+  let parsed = null;
+  try { parsed = JSON.parse(txt); populateRepoDiff(parsed); } catch (_) {
+    populateRepoDiff({ error: txt });
+    if ($('repoDiffOut')) $('repoDiffOut').textContent = txt;
+  }
+  if (!r.ok) {
+    showTabBanner('Import failed: ' + ((parsed && parsed.error) || txt).slice(0, 90), 'bad', 4500);
+    return;
+  }
   await loadRepos();
   toast('Repository imported to turtle-agent-work.');
+  showTabBanner(`Imported ${parsed ? (parsed.repo || 'repo') : 'repo'} to turtle-agent-work`, 'accent', 4500);
 }
 
 async function refreshRepoDiff() {
@@ -743,7 +787,15 @@ async function commitAndPush(push) {
   const r = await fetch('/v1/projects/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo, message, push }) });
   const d = await r.json();
   populateRepoDiff(d);
-  toast(d.blocked ? 'BLOCKED: Secret detected!' : (push ? 'Committed & pushed!' : 'Committed locally.'));
+  if (d.blocked) {
+    toast('BLOCKED: Secret detected!');
+    showTabBanner('BLOCKED: Secret detected in staged diff!', 'bad', 4500);
+  } else if (!r.ok || d.error) {
+    showTabBanner((push ? 'Push failed: ' : 'Commit failed: ') + (d.error || 'error'), 'bad', 4500);
+  } else {
+    toast(push ? 'Committed & pushed!' : 'Committed locally.');
+    showTabBanner(push ? `Committed & pushed ${repo}` : `Committed ${repo} locally`, 'ok', 4500);
+  }
 }
 
 async function resetRepo() {
@@ -752,9 +804,18 @@ async function resetRepo() {
   if (!confirm(`Confirm hard reset of ${repo} (turtle-agent-work)?`)) return;
   const r = await fetch('/v1/projects/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo, reset: true, confirm: true }) });
   const txt = await r.text();
-  try { populateRepoDiff(JSON.parse(txt)); } catch (_) { if ($('repoDiffOut')) $('repoDiffOut').textContent = txt; }
+  let parsed = null;
+  try { parsed = JSON.parse(txt); populateRepoDiff(parsed); } catch (_) {
+    populateRepoDiff({ error: txt });
+    if ($('repoDiffOut')) $('repoDiffOut').textContent = txt;
+  }
+  if (!r.ok) {
+    showTabBanner('Reset failed: ' + ((parsed && parsed.error) || txt).slice(0, 90), 'bad', 4500);
+    return;
+  }
   await refreshRepoDiff();
   toast('Branch reset.');
+  showTabBanner(`Reset ${repo} (turtle-agent-work)`, 'accent', 4500);
 }
 
 async function syncRepoOrigin() {
@@ -762,9 +823,15 @@ async function syncRepoOrigin() {
   if (!repo) return;
   if (!confirm('Sync turtle-agent-work with origin/main?')) return;
   const r = await fetch('/v1/projects/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo, sync: true, confirm: true }) });
-  const d = await r.json();
-  populateRepoDiff(d);
+  const txt = await r.text();
+  let d = null;
+  try { d = JSON.parse(txt); populateRepoDiff(d); } catch (_) { populateRepoDiff({ error: txt }); }
+  if (!r.ok || (d && d.error)) {
+    showTabBanner('Sync failed: ' + ((d && d.error) || txt).slice(0, 90), 'bad', 4500);
+    return;
+  }
   toast('Synced turtle-agent-work with origin/main.');
+  showTabBanner(`Synced ${repo} with origin/main`, 'ok', 4500);
 }
 
 /* ==================== SECRET VAULT ==================== */
@@ -994,21 +1061,27 @@ async function sendInspirerMsg() {
   renderInspirerChat();
   const repo = ($('coderRepoSelect') && $('coderRepoSelect').value) || '';
   const model = ($('coderModelInput') && $('coderModelInput').value) || 'bonsai';
+  const target_node = ($('coderTargetNode') && $('coderTargetNode').value) || 'local';
+  const system_prompt = ($('architectSysPrompt') && $('architectSysPrompt').value.trim()) || '';
+  const tempRaw = $('architectTemp') ? parseFloat($('architectTemp').value) : NaN;
   if (typeof window.setMatrixThinking === 'function') {
     window.setMatrixThinking(true, text);
   }
   try {
+    const payload = {
+      repo,
+      model,
+      target_node,
+      purpose: 'architect',
+      last_run_summary: buildLastCoderRunSummary(),
+      messages: inspirerMessages
+    };
+    if (system_prompt) payload.system_prompt = system_prompt;
+    if (Number.isFinite(tempRaw)) payload.temperature = tempRaw;
     const r = await fetch('/v1/coder/inspire', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        repo,
-        model,
-        target_node: 'local',
-        purpose: 'architect',
-        last_run_summary: buildLastCoderRunSummary(),
-        messages: inspirerMessages
-      })
+      body: JSON.stringify(payload)
     });
     if (!r.ok) throw new Error(await r.text());
     const d = await r.json();
@@ -1166,6 +1239,7 @@ async function startCoderRun() {
   if (!prompt) return;
   const repo = ($('coderRepoSelect').value || ($('repoSelect') && $('repoSelect').value) || 'paged-proxy').trim();
   const model = ($('coderModelInput').value || 'bonsai').trim();
+  const target_node = ($('coderTargetNode') && $('coderTargetNode').value) || 'local';
 
   clearCoderFeed(false);
   coderTraceMeta = { repo, model, prompt, startedAt: new Date().toISOString() };
@@ -1183,7 +1257,8 @@ async function startCoderRun() {
         repo,
         prompt,
         model,
-        max_steps: parseInt(($('coderMaxSteps') && $('coderMaxSteps').value) || '0', 10)
+        max_steps: parseInt(($('coderMaxSteps') && $('coderMaxSteps').value) || '0', 10),
+        target_node
       }),
       signal: coderAbortCtrl.signal
     });
@@ -1318,6 +1393,102 @@ function handleCoderEvent(ev) {
   }
 }
 
+/* ==================== TURTLENET SWARM ==================== */
+
+async function saveTurtleNetConfig() {
+  const repo = ($('tnGitHubRepo') && $('tnGitHubRepo').value.trim()) || '';
+  const ghToken = ($('tnGitHubToken') && $('tnGitHubToken').value.trim()) || '';
+  const swarmToken = ($('tnSwarmToken') && $('tnSwarmToken').value.trim()) || '';
+  const peers = (($('tnManualPeers') && $('tnManualPeers').value) || '')
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  try {
+    const r = await fetch('/v1/turtlenet/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        turtlenet_github_repo: repo,
+        turtlenet_github_token: ghToken,
+        turtlenet_token: swarmToken,
+        turtlenet_peers: peers
+      })
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const d = await r.json();
+    if ($('tnStatusMsg')) $('tnStatusMsg').textContent = d.message || 'TurtleNet config saved.';
+    showTabBanner('TurtleNet Swarm config saved', 'ok', 4500);
+    await loadConfig();
+  } catch (e) {
+    if ($('tnStatusMsg')) $('tnStatusMsg').textContent = 'Save error: ' + e.message;
+    showTabBanner('TurtleNet config error: ' + e.message, 'bad', 4500);
+  }
+}
+
+async function announceTurtleNetNode() {
+  try {
+    const r = await fetch('/v1/turtlenet/announce', { method: 'POST' });
+    const txt = await r.text();
+    if (!r.ok) throw new Error(txt);
+    const d = JSON.parse(txt);
+    if ($('tnStatusMsg')) $('tnStatusMsg').textContent = `Announced ${d.entry && d.entry.hostname} -> ${d.repo} (${d.peers_count} entries)`;
+    showTabBanner(`Beacon published to ${d.repo}`, 'accent', 4500);
+    await loadTurtleNetPeers();
+  } catch (e) {
+    if ($('tnStatusMsg')) $('tnStatusMsg').textContent = 'Announce error: ' + e.message;
+    showTabBanner('Beacon announce failed: ' + e.message.slice(0, 80), 'bad', 4500);
+  }
+}
+
+function useTurtleNetPeer(url) {
+  const sel = $('coderTargetNode');
+  if (sel) {
+    if (!Array.from(sel.options).some(o => o.value === url)) {
+      const opt = document.createElement('option');
+      opt.value = url;
+      opt.textContent = url;
+      sel.appendChild(opt);
+    }
+    sel.value = url;
+  }
+  switchTab('tab6');
+  showTabBanner('Coder routed to ' + url, 'accent', 4500);
+}
+
+async function loadTurtleNetPeers() {
+  try {
+    const r = await fetch('/v1/turtlenet/peers');
+    if (!r.ok) return;
+    const d = await r.json();
+    const peers = Array.isArray(d.peers) ? d.peers : [];
+    turtleNetOnlineCount = d.online_count || 0;
+    if ($('nodePill')) $('nodePill').textContent = `Node: local (${turtleNetOnlineCount} online)`;
+    if ($('tnOnlineBadge')) $('tnOnlineBadge').textContent = `${turtleNetOnlineCount} / ${peers.length} online`;
+    if ($('tnPeersBody')) {
+      $('tnPeersBody').innerHTML = peers.length
+        ? peers.map(p => {
+            const st = p.online ? '<span class="badge --ok">ONLINE</span>' : '<span class="badge --bad">OFFLINE</span>';
+            const lat = p.online ? `${p.latency_ms} ms` : (escapeHtml(p.error || '-'));
+            const act = p.online ? `<button class="primary" onclick="useTurtleNetPeer('${escapeHtml(p.url)}')">Use in Coder</button>` : '-';
+            return `<tr><td><strong>${escapeHtml(p.hostname || '-')}</strong></td><td><code>${escapeHtml(p.url)}</code></td><td>${escapeHtml(p.source || '-')}</td><td>${st}</td><td>${lat}</td><td>${escapeHtml(p.active_model || '-')}</td><td>${escapeHtml(p.gpu || '-')}</td><td>${p.online ? formatUptime(p.uptime_seconds) : '-'}</td><td>${act}</td></tr>`;
+          }).join('')
+        : '<tr><td colspan="9" style="color:var(--muted)">No peers discovered yet. Configure GitHub repo or manual peers above.</td></tr>';
+    }
+    const sel = $('coderTargetNode');
+    if (sel) {
+      const prev = sel.value || 'local';
+      const opts = ['<option value="local">local</option>'];
+      for (const p of peers) {
+        if (p.online) {
+          opts.push(`<option value="${escapeHtml(p.url)}">${escapeHtml((p.hostname || p.url) + ' (' + p.latency_ms + 'ms)')}</option>`);
+        }
+      }
+      sel.innerHTML = opts.join('');
+      if (Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+    }
+  } catch (_) {}
+}
+
 /* ==================== BOOTSTRAP ==================== */
 
 function refreshAll() {
@@ -1330,6 +1501,7 @@ initCoderPromptDraft();
 loadConfig();
 loadBlockStudio();
 loadRepos().then(restoreCoderLastRun);
+loadTurtleNetPeers();
 connectPhaseSSE();
 refreshAll();
 setInterval(refreshAll, 2500);

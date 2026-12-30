@@ -688,12 +688,14 @@ func (vm *VaultManager) DiffGitRepo(repoName string) (map[string]interface{}, er
 	branch, _ := runGit(dest, "rev-parse", "--abbrev-ref", "HEAD")
 	status, _ := runGit(dest, "status", "--short")
 	diff, _ := runGit(dest, "diff")
+	remoteURL, _ := runGit(dest, "remote", "get-url", "origin")
 	findings := ScanGitDiffForSecrets(diff)
 	return map[string]interface{}{
 		"repo":            sanitizeRepoDirName(repoName),
 		"branch":          branch,
 		"status":          status,
 		"diff":            diff,
+		"remote_url":      strings.TrimSpace(remoteURL),
 		"secret_findings": findings,
 	}, nil
 }

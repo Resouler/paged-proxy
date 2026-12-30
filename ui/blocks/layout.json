@@ -6,7 +6,8 @@
     { "id": "tab3", "label": "3. Profiles, Security & Guide", "order": 30 },
     { "id": "tab4", "label": "4. Project", "order": 40 },
     { "id": "tab5", "label": "5. Vault", "order": 50 },
-    { "id": "tab6", "label": "6. 8GB Coder", "order": 60 }
+    { "id": "tab6", "label": "6. 8GB Coder", "order": 60 },
+    { "id": "tab7", "label": "7. TurtleNet", "order": 70 }
   ],
   "blocks": [
     { "id": "shell-header", "file": "shell-header.html", "title": "Header & Live Telemetry Pills", "zone": "top", "order": 10, "enabled": true },
@@ -36,6 +37,8 @@
     { "id": "vault-secrets", "file": "vault-secrets.html", "title": "Timed 2FA-Locked AES-256-GCM Secret Vault", "zone": "tab", "tab": "tab5", "order": 10, "enabled": true },
 
     { "id": "coder-workbench", "file": "coder-workbench.html", "title": "8GB Native Coder Workbench", "zone": "tab", "tab": "tab6", "order": 10, "enabled": true },
+
+    { "id": "turtlenet-swarm", "file": "turtlenet-swarm.html", "title": "TurtleNet Swarm — GitHub Beacon & Tailscale Mesh", "zone": "tab", "tab": "tab7", "order": 10, "enabled": true },
 
     { "id": "shell-footer", "file": "shell-footer.html", "title": "Footer", "zone": "bottom", "order": 10, "enabled": true }
   ]

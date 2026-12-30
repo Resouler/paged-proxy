@@ -175,6 +175,10 @@ type ProxyConfig struct {
 	AgentMode             AgentModeConfig         `json:"agent_mode"`
 	SimulacrumOracle      OracleConfig            `json:"simulacrum_oracle"`
 	V3Part2               V3Part2Config           `json:"v3_part2"`
+	TurtleNetGitHubRepo   string                  `json:"turtlenet_github_repo,omitempty"`
+	TurtleNetGitHubToken  string                  `json:"turtlenet_github_token,omitempty"`
+	TurtleNetPeers        []string                `json:"turtlenet_peers,omitempty"`
+	TurtleNetToken        string                  `json:"turtlenet_token,omitempty"`
 }
 
 func (p *ProxyConfig) UnmarshalJSON(data []byte) error {
@@ -598,6 +602,14 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 	if cfg.SimulacrumOracle.MaxLessonsChars <= 0 {
 		cfg.SimulacrumOracle.MaxLessonsChars = def.SimulacrumOracle.MaxLessonsChars
 	}
+	cfg.TurtleNetGitHubRepo = strings.Trim(strings.TrimSpace(cfg.TurtleNetGitHubRepo), "/")
+	cfg.TurtleNetGitHubRepo = strings.TrimSuffix(cfg.TurtleNetGitHubRepo, ".git")
+	if len(cfg.TurtleNetPeers) > 0 {
+		for i := range cfg.TurtleNetPeers {
+			cfg.TurtleNetPeers[i] = strings.TrimRight(strings.TrimSpace(cfg.TurtleNetPeers[i]), "/")
+		}
+	}
+	cfg.TurtleNetToken = strings.TrimSpace(cfg.TurtleNetToken)
 	return cfg
 }
 
