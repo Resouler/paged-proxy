@@ -337,10 +337,7 @@
       const src = recCtx.createMediaStreamSource(recStream);
       recProc = recCtx.createScriptProcessor(4096, 1, 1);
       recChunks = [];
-      recProc.onaudioprocess = (e) => {
-        if (!isRecording) return;
-        recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-      };
+      recProc.onaudioprocess = (e) => { if (!isRecording) return; const ch = e.inputBuffer.getChannelData(0); recChunks.push(new Float32Array(ch)); let rms = 0; for (let i = 0; i < ch.length; i += 8) rms += ch[i]*ch[i]; rms = Math.sqrt(rms / (ch.length/8)); const bars = Math.min(6, Math.round(rms * 45)); const b1 = el('pageAvatarPTTBtn'); if (b1) b1.textContent = '🔴 ' + '█'.repeat(bars) + '░'.repeat(6 - bars); };
       src.connect(recProc);
       recProc.connect(recCtx.destination);
       isRecording = true;
@@ -400,23 +397,7 @@
 
       const repo = (el('coderRepoSelect') && el('coderRepoSelect').value) || '';
       const model = (el('coderModelInput') && el('coderModelInput').value) || 'bonsai';
-      const ir = await fetch('/v1/coder/inspire', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          repo,
-          model,
-          target_node: 'local',
-          purpose: 'chat',
-          messages: pttHistory
-        })
-      });
-      if (!ir.ok) {
-        setSnippet('Ask Page error: ' + (await ir.text()).slice(0, 140), '', 'alert');
-        return;
-      }
-      const id = await ir.json();
-      const reply = id.reply || '(empty response)';
+      const ir = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, stream: false, max_tokens: 220, messages: [{ role: 'system', content: 'You are Page, a witty, friendly ghost-turtle AI workshop companion living inside paged_proxy on an 8GB GPU. Always begin your reply with [happy], [thinking], or [alert]. Keep spoken replies concise (1-3 short sentences), natural, and conversational without markdown code blocks.' }, ...pttHistory] }) }); if (!ir.ok) { setSnippet('Chat error: ' + (await ir.text()).slice(0, 140), '', 'alert'); return; } const id = await ir.json(); const reply = (id.choices && id.choices[0] && id.choices[0].message && id.choices[0].message.content) || '(empty response)';
       pttHistory.push({ role: 'assistant', content: reply });
       const parsed = parseMoodTags(reply);
       setSnippet(parsed.cleaned.slice(0, 220), '', parsed.mood || 'happy');
