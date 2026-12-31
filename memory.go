@@ -129,7 +129,7 @@ func (ms *MemoryStore) saveLocked() error {
 	return nil
 }
 
-func tokenizeBM25(text string) []string {
+func tokenizeMemoryBM25(text string) []string {
 	raw := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 	})
@@ -144,7 +144,7 @@ func tokenizeBM25(text string) []string {
 }
 
 func bm25Rank(docs []string, query string, topK int) []int {
-	qTerms := tokenizeBM25(query)
+	qTerms := tokenizeMemoryBM25(query)
 	if len(qTerms) == 0 || len(docs) == 0 || topK <= 0 {
 		return nil
 	}
@@ -160,7 +160,7 @@ func bm25Rank(docs []string, query string, topK int) []int {
 	docFreq := make(map[string]int, len(uniqQ))
 	avgDL := 0.0
 	for i, d := range docs {
-		toks := tokenizeBM25(d)
+		toks := tokenizeMemoryBM25(d)
 		docTokens[i] = toks
 		avgDL += float64(len(toks))
 		seenD := make(map[string]bool, len(toks))
