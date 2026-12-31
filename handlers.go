@@ -272,6 +272,7 @@ func (s *ProxyServer) Routes() http.Handler {
 	mux.HandleFunc("/v1/coder/stop", s.handleCoderStop)
 	mux.HandleFunc("/v1/coder/inspire", s.handleCoderInspire)
 	mux.HandleFunc("/v1/ui/blocks", s.handleUIBlocks)
+	mux.HandleFunc("/ui/avatar/", s.handleUIAvatarAsset)
 	mux.HandleFunc("/ui/", s.handleUIAsset)
 	mux.HandleFunc("/v1/alerts/test", s.alerts.HandleTestAlert)
 	mux.HandleFunc("/v1/debug-bundle", s.handleDebugBundle)
@@ -600,6 +601,57 @@ func composeModularDashboard(fsys fs.FS) (string, error) {
 	out = strings.ReplaceAll(out, "{{BOTTOM_BLOCKS}}", bottomBuf.String())
 	out = strings.ReplaceAll(out, "{{TAB_BUTTONS}}", tabBtnsBuf.String())
 	return out, nil
+}
+
+func (s *ProxyServer) handleUIAvatarAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cleanPath := path.Clean(r.URL.Path)
+	if !strings.HasPrefix(cleanPath, "/ui/avatar/") || strings.Contains(r.URL.Path, "..") || strings.ContainsRune(r.URL.Path, '\\') {
+		http.NotFound(w, r)
+		return
+	}
+	rel := strings.TrimPrefix(cleanPath, "/ui/avatar/")
+	if rel == "" || rel == "." {
+		http.NotFound(w, r)
+		return
+	}
+	baseDir := filepath.Join("ui", "avatar"); if _, err := os.Stat(baseDir); err != nil { if exe, e2 := os.Executable(); e2 == nil { baseDir = filepath.Join(filepath.Dir(exe), "ui", "avatar") } }
+	fullPath := filepath.Join(baseDir, filepath.FromSlash(rel))
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	absFull, err := filepath.Abs(fullPath)
+	if err != nil || !strings.HasPrefix(absFull, absBase+string(filepath.Separator)) {
+		http.NotFound(w, r)
+		return
+	}
+	info, err := os.Stat(absFull)
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".js", ".mjs":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	case ".vrm", ".glb":
+		w.Header().Set("Content-Type", "model/gltf-binary")
+	case ".gltf":
+		w.Header().Set("Content-Type", "model/gltf+json; charset=utf-8")
+	case ".json":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	case ".wasm":
+		w.Header().Set("Content-Type", "application/wasm")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-UI-Source", "disk-avatar")
+	http.ServeFile(w, r, absFull)
 }
 
 func (s *ProxyServer) handleUIAsset(w http.ResponseWriter, r *http.Request) {
