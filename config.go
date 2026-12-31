@@ -179,6 +179,14 @@ type ProxyConfig struct {
 	TurtleNetGitHubToken  string                  `json:"turtlenet_github_token,omitempty"`
 	TurtleNetPeers        []string                `json:"turtlenet_peers,omitempty"`
 	TurtleNetToken        string                  `json:"turtlenet_token,omitempty"`
+	AudioMode             string                  `json:"audio_mode"`
+	AudioPiperBin         string                  `json:"audio_piper_bin"`
+	AudioPiperModel       string                  `json:"audio_piper_model"`
+	AudioWhisperBin       string                  `json:"audio_whisper_bin"`
+	AudioWhisperModel     string                  `json:"audio_whisper_model"`
+	AudioAPIBaseURL       string                  `json:"audio_api_base_url,omitempty"`
+	AudioAPIKeySecret     string                  `json:"audio_api_key_secret,omitempty"`
+	AudioAPIVoice         string                  `json:"audio_api_voice,omitempty"`
 }
 
 func (p *ProxyConfig) UnmarshalJSON(data []byte) error {
@@ -365,6 +373,11 @@ func defaultConfig() ProxyConfig {
 				NgramRepeatThreshold:  3,
 			},
 		},
+		AudioMode:         "offline",
+		AudioPiperBin:     "audio_bin/piper/piper.exe",
+		AudioPiperModel:   "audio_bin/piper/en_US-lessac-medium.onnx",
+		AudioWhisperBin:   "audio_bin/whisper/whisper-cli.exe",
+		AudioWhisperModel: "audio_bin/whisper/ggml-base.en.bin",
 	}
 }
 
@@ -610,6 +623,27 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 		}
 	}
 	cfg.TurtleNetToken = strings.TrimSpace(cfg.TurtleNetToken)
+	switch strings.ToLower(strings.TrimSpace(cfg.AudioMode)) {
+	case "offline", "api":
+		cfg.AudioMode = strings.ToLower(strings.TrimSpace(cfg.AudioMode))
+	default:
+		cfg.AudioMode = def.AudioMode
+	}
+	if strings.TrimSpace(cfg.AudioPiperBin) == "" {
+		cfg.AudioPiperBin = def.AudioPiperBin
+	}
+	if strings.TrimSpace(cfg.AudioPiperModel) == "" {
+		cfg.AudioPiperModel = def.AudioPiperModel
+	}
+	if strings.TrimSpace(cfg.AudioWhisperBin) == "" {
+		cfg.AudioWhisperBin = def.AudioWhisperBin
+	}
+	if strings.TrimSpace(cfg.AudioWhisperModel) == "" {
+		cfg.AudioWhisperModel = def.AudioWhisperModel
+	}
+	cfg.AudioAPIBaseURL = strings.TrimRight(strings.TrimSpace(cfg.AudioAPIBaseURL), "/")
+	cfg.AudioAPIKeySecret = strings.TrimSpace(cfg.AudioAPIKeySecret)
+	cfg.AudioAPIVoice = strings.TrimSpace(cfg.AudioAPIVoice)
 	return cfg
 }
 

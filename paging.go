@@ -664,6 +664,22 @@ func (pm *PageManager) SetScrubber(fn func(string) string) {
 	pm.mu.Unlock()
 }
 
+func (pm *PageManager) DataDir() string {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.pagesDir
+}
+
+func (pm *PageManager) ScrubText(s string) string {
+	pm.mu.RLock()
+	fn := pm.scrubber
+	pm.mu.RUnlock()
+	if fn != nil {
+		return fn(s)
+	}
+	return ScrubSecretRegexes(s)
+}
+
 func (pm *PageManager) scrubLocked(s string) string {
 	if pm.scrubber != nil {
 		return pm.scrubber(s)

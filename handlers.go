@@ -111,6 +111,7 @@ type ProxyServer struct {
 	cfgStore        *ConfigStore
 	pm              *PageManager
 	stats           *StatsStore
+	memory          *MemoryStore
 	wd              *Watchdog
 	alerts          *AlertDispatcher
 	auth            *RemoteAuthManager
@@ -148,6 +149,7 @@ func NewProxyServer(cs *ConfigStore, pm *PageManager, ss *StatsStore, wd *Watchd
 	s := &ProxyServer{
 		cfgStore:      cs,
 		pm:            pm,
+		memory:        NewMemoryStore(pm.DataDir(), pm.ScrubText),
 		stats:         ss,
 		wd:            wd,
 		alerts:        alerts,
@@ -176,6 +178,9 @@ func (s *ProxyServer) SetSecurityManagers(alerts *AlertDispatcher, auth *RemoteA
 	if vault != nil {
 		s.vault = vault
 		s.pm.SetScrubber(vault.ScrubSecrets)
+		if s.memory != nil {
+			s.memory.SetScrubber(vault.ScrubSecrets)
+		}
 	}
 }
 
@@ -275,6 +280,10 @@ func (s *ProxyServer) Routes() http.Handler {
 	mux.HandleFunc("/v1/turtlenet/announce", s.handleTurtleNetAnnounce)
 	mux.HandleFunc("/v1/turtlenet/peers", s.handleTurtleNetPeers)
 	mux.HandleFunc("/v1/turtlenet/config", s.handleTurtleNetConfig)
+	mux.HandleFunc("/v1/memory", s.handleMemory)
+	mux.HandleFunc("/v1/audio/status", s.handleAudioStatus)
+	mux.HandleFunc("/v1/audio/speech", s.handleAudioSpeech)
+	mux.HandleFunc("/v1/audio/transcriptions", s.handleAudioTranscriptions)
 	return s.wrapTurtleNetSandbox(mux)
 }
 

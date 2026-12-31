@@ -674,6 +674,12 @@ Behavioral Rules:
 			nudge = strings.ReplaceAll(nudge, "{{line_hint}}", lineHint)
 			fmt.Fprintf(&taskPrompt, "\n%s\n", nudge)
 		}
+		if s.memory != nil {
+			lessonQuery := job.Title + " " + job.TargetFile + " " + job.Instructions
+			if recalled := s.memory.RecallLessons(workDir, lessonQuery, 3, 600); len(recalled) > 0 {
+				fmt.Fprintf(&taskPrompt, "\nRelevant workspace lessons:\n- %s\n", strings.Join(recalled, "\n- "))
+			}
+		}
 
 		messages := []map[string]interface{}{
 			{"role": "system", "content": sysPrompt},
@@ -943,6 +949,14 @@ Behavioral Rules:
 					editedThisAttempt = true
 					lastSummary = summarizeCoderOutput(output)
 				}
+				if s.memory != nil && (tc.Name == "patch_file" || tc.Name == "replace_lines") {
+					if !ok {
+						_ = s.memory.AppendLesson(workDir, fmt.Sprintf("%s on %s failed: %s", tc.Name, job.TargetFile, summarizeCoderOutput(output)))
+					} else if strings.Contains(output, "[verify_edit ERROR]") || strings.Contains(output, "[verify_edit JSON ERROR]") {
+						errIdx := strings.Index(output, "[verify_edit")
+						_ = s.memory.AppendLesson(workDir, fmt.Sprintf("verify_edit after %s on %s: %s", tc.Name, job.TargetFile, output[errIdx:]))
+					}
+				}
 				emit("tool_done", map[string]interface{}{
 					"step":    globalStep,
 					"tool":    tc.Name,
@@ -1002,6 +1016,9 @@ Behavioral Rules:
 		}
 
 		job.LastError = verifyErr
+		if s.memory != nil {
+			_ = s.memory.AppendLesson(workDir, fmt.Sprintf("%s (%s): %s", job.ID, job.TargetFile, verifyErr))
+		}
 		if job.Attempts < job.MaxAttempts {
 			job.Status = "retrying"
 			emit("job_update", map[string]interface{}{"job": cloneJobTask(*job)})
@@ -2339,6 +2356,35 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 	}
 	if override := strings.TrimSpace(req.SystemPrompt); override != "" {
 		sysPrompt = override
+	}
+	if s.memory != nil {
+		lastUserText := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if strings.EqualFold(req.Messages[i].Role, "user") {
+				lastUserText = strings.TrimSpace(extractText(req.Messages[i].Content))
+				break
+			}
+		}
+		for _, fact := range extractRememberedFacts(lastUserText) {
+			_, _ = s.memory.Upsert(MemoryEntry{
+				Kind:      "memory",
+				Workspace: strings.TrimSpace(req.Repo),
+				Content:   fact,
+				Source:    "ask_page",
+			})
+		}
+		if mems := s.memory.SearchMemories(lastUserText, strings.TrimSpace(req.Repo), 4); len(mems) > 0 {
+			var memBuf strings.Builder
+			memBuf.WriteString("\n\nShared workshop memory:\n")
+			for _, m := range mems {
+				if m.Title != "" {
+					fmt.Fprintf(&memBuf, "- %s: %s\n", m.Title, m.Content)
+				} else {
+					fmt.Fprintf(&memBuf, "- %s\n", m.Content)
+				}
+			}
+			sysPrompt += memBuf.String()
+		}
 	}
 
 	msgs := make([]map[string]any, 0, len(req.Messages)+2)

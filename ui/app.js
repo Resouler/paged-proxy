@@ -1322,6 +1322,9 @@ async function sendInspirerMsg() {
     const d = await r.json();
     inspirerMessages.push({ role: 'assistant', content: d.reply || '(empty response)' });
     renderInspirerChat();
+    if (typeof window.pageAvatarOnReply === 'function') {
+      window.pageAvatarOnReply(d.reply || '');
+    }
     if (typeof window.tamaAwardXP === 'function') {
       window.tamaAwardXP(d.master_prompt ? 20 : 10, d.master_prompt ? 'Prompt architected! +20 XP!' : 'Brainstormed with Page! +10 XP!');
     }
@@ -1565,6 +1568,9 @@ function handleCoderEvent(ev) {
     if (typeof window.setMatrixThinking === 'function') {
       window.setMatrixThinking(true, ev.delta || '');
     }
+    if (typeof window.pageAvatarSetMood === 'function') {
+      window.pageAvatarSetMood('thinking', 0);
+    }
     if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(true);
     if (!coderCurThinkEl) {
       const card = appendCoderCard(`
@@ -1629,11 +1635,17 @@ function handleCoderEvent(ev) {
         pre.textContent = ev.diff;
         card.appendChild(pre);
       }
+      if (typeof window.pageAvatarSetSnippet === 'function' && (ev.diff || !ev.ok)) {
+        window.pageAvatarSetSnippet(`${ev.tool} ${ev.ok ? 'OK' : 'FAILED'}`, ev.diff || ev.summary || '', ev.ok ? 'happy' : 'alert');
+      }
     }
   } else if (ev.type === 'done') {
     if (typeof window.setMatrixThinking === 'function') window.setMatrixThinking(false);
     if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(false);
     if (!tamaReplaying && typeof window.tamaOnCoderDone === 'function') window.tamaOnCoderDone(ev);
+    if (typeof window.pageAvatarSetSnippet === 'function') {
+      window.pageAvatarSetSnippet('Coder ' + (ev.reason || 'done'), '', ev.reason === 'completed_with_failures' ? 'alert' : 'happy');
+    }
     if (pill) {
       pill.textContent = '✓ Finished (' + (ev.reason || 'done') + ')';
       pill.style.color = 'var(--good)';
