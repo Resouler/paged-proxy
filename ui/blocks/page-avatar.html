@@ -14,7 +14,7 @@
     </div>
 
     <div class="pa-body">
-      <div class="pa-canvas-wrap" onclick="pageAvatarPet()" title="Click Page to say hi">
+      <div class="pa-canvas-wrap pa-stage-wrap" onclick="pageAvatarPet()" title="Click Page to say hi">
         <canvas id="pageAvatarCanvas" width="212" height="148"></canvas>
         <span id="pageAvatarVramPill" class="pa-vram-pill">0.00 GB VRAM</span>
       </div>
@@ -60,6 +60,7 @@
   </div>
 </div>
 
+<script type="importmap">{"imports":{"three":"/ui/avatar/three.module.js","@pixiv/three-vrm":"/ui/avatar/three-vrm.module.js"}}</script>
 <script>
 (function() {
   const DOCK_KEY = 'page_avatar_dock';
@@ -90,6 +91,21 @@
   let recChunks = [];
   let recSampleRate = 16000;
   let pttHistory = [];
+
+  let vrmActive = false;
+  let vrmCanvas = null;
+  let vrmRenderer = null;
+  let vrmScene = null;
+  let vrmCamera = null;
+  let vrmInstance = null;
+  let vrmChestNode = null;
+  let vrmHeadNode = null;
+  let vrmResizeObs = null;
+  let vrmResizeFn = null;
+  let vrmLastTs = 0;
+  let vrmHeadTilt = 0;
+  let vrmMoodWeights = { happy: 0, relaxed: 0, surprised: 0, angry: 0 };
+  let blinkVal = 0;
 
   try {
     const d = localStorage.getItem(DOCK_KEY);
@@ -129,6 +145,7 @@
       const minBtn = el('pageAvatarMinBtn');
       if (minBtn) minBtn.textContent = minimized ? '▢' : '—';
       if (minimized) stage.classList.add('pa-minimized');
+      if (vrmActive && vrmResizeFn) requestAnimationFrame(vrmResizeFn);
       return;
     }
 
@@ -157,6 +174,7 @@
     const minBtn = el('pageAvatarMinBtn');
     if (minBtn) minBtn.textContent = minimized ? '▢' : '—';
     if (minimized) stage.classList.add('pa-minimized');
+    if (vrmActive && vrmResizeFn) requestAnimationFrame(vrmResizeFn);
   }
 
   function updateVoiceBtn() {
@@ -407,13 +425,8 @@
     }
   }
 
-  function drawGhostTurtle(ctx, W, H, now, compact) {
-    ctx.clearRect(0, 0, W, H);
-    const cx = W / 2;
-    const baseY = compact ? H * 0.62 : H * 0.66;
-    const scale = compact ? 0.56 : 1.0;
-
-    // FFT lip-sync sampling
+  function sampleAudioAndBlink(now) {
+    // Live Web Audio FFT lip-sync sampling
     let targetMouth = 0;
     if (isSpeaking && analyser && fftData) {
       analyser.getByteFrequencyData(fftData);
@@ -427,12 +440,24 @@
     }
     mouthOpen += (targetMouth - mouthOpen) * 0.35;
 
-    // Blinking & sway
+    // Periodic blinking (smooth [0..1])
     if (now > nextBlinkAt) {
       blinkUntil = now + 150;
       nextBlinkAt = now + 2600 + Math.random() * 3200;
     }
-    const blinking = now < blinkUntil;
+    if (now < blinkUntil) {
+      blinkVal = Math.max(0, Math.min(1, 1 - Math.abs(((blinkUntil - now) / 75) - 1)));
+    } else {
+      blinkVal = 0;
+    }
+  }
+
+  function drawGhostTurtle(ctx, W, H, now, compact) {
+    ctx.clearRect(0, 0, W, H);
+    const cx = W / 2;
+    const baseY = compact ? H * 0.62 : H * 0.66;
+    const scale = compact ? 0.56 : 1.0;
+    const blinking = blinkVal > 0.3;
     const bob = Math.sin(now * 0.0028) * 3.5 * scale;
     const sway = Math.sin(now * 0.0017) * 0.045 + (isSpeaking ? Math.sin(now * 0.012) * mouthOpen * 0.04 : 0);
 
@@ -616,14 +641,205 @@
     ctx.restore();
   }
 
+  function teardownVrmFallback() {
+    vrmActive = false;
+    vrmInstance = null;
+    vrmChestNode = null;
+    vrmHeadNode = null;
+    if (vrmResizeObs) { try { vrmResizeObs.disconnect(); } catch (_) {} vrmResizeObs = null; }
+    if (vrmResizeFn) { window.removeEventListener('resize', vrmResizeFn); vrmResizeFn = null; }
+    if (vrmCanvas && vrmCanvas.parentElement) vrmCanvas.parentElement.removeChild(vrmCanvas);
+    vrmCanvas = null;
+    if (vrmRenderer) { try { vrmRenderer.dispose(); } catch (_) {} vrmRenderer = null; }
+    const c2d = el('pageAvatarCanvas');
+    if (c2d) c2d.style.display = '';
+  }
+
+  async function initVrmAvatar() {
+    const c2d = el('pageAvatarCanvas');
+    const wrap = document.querySelector('.pa-stage-wrap') || (c2d && c2d.parentElement);
+    if (!c2d || !wrap) return;
+    try {
+      const probe = await fetch('/ui/avatar/page.vrm', { method: 'HEAD' });
+      if (!probe.ok) return;
+    } catch (_) {
+      return;
+    }
+
+    c2d.style.display = 'none';
+    vrmCanvas = el('pageAvatarVrmCanvas');
+    if (!vrmCanvas) {
+      vrmCanvas = document.createElement('canvas');
+      vrmCanvas.id = 'pageAvatarVrmCanvas';
+      vrmCanvas.style.width = '100%';
+      vrmCanvas.style.height = '100%';
+      vrmCanvas.style.display = 'block';
+      const pill = el('pageAvatarVramPill');
+      if (pill && pill.parentElement === wrap) wrap.insertBefore(vrmCanvas, pill);
+      else wrap.appendChild(vrmCanvas);
+    }
+
+    try {
+      const [THREE, gltfMod, vrmMod] = await Promise.all([
+        import('/ui/avatar/three.module.js'),
+        import('/ui/avatar/GLTFLoader.js'),
+        import('/ui/avatar/three-vrm.module.js')
+      ]);
+      const { GLTFLoader } = gltfMod;
+      const { VRMLoaderPlugin, VRMUtils } = vrmMod;
+
+      vrmRenderer = new THREE.WebGLRenderer({
+        canvas: vrmCanvas,
+        alpha: true,
+        antialias: true,
+        powerPreference: 'low-power'
+      });
+      vrmRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      if ('outputColorSpace' in vrmRenderer && THREE.SRGBColorSpace) {
+        vrmRenderer.outputColorSpace = THREE.SRGBColorSpace;
+      }
+      vrmRenderer.setClearColor(0x000000, 0);
+      vrmCanvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        teardownVrmFallback();
+      }, false);
+
+      vrmScene = new THREE.Scene();
+      vrmScene.add(new THREE.HemisphereLight(0xe6fffb, 0x1e293b, 1.15));
+      const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
+      keyLight.position.set(1.0, 1.8, 2.2);
+      vrmScene.add(keyLight);
+      const rimLight = new THREE.DirectionalLight(0x2dd4bf, 0.55);
+      rimLight.position.set(-1.5, 1.2, -1.2);
+      vrmScene.add(rimLight);
+
+      vrmCamera = new THREE.PerspectiveCamera(28, 1, 0.1, 20);
+
+      const loader = new GLTFLoader();
+      loader.register((parser) => new VRMLoaderPlugin(parser));
+      const gltf = await loader.loadAsync('/ui/avatar/page.vrm');
+      const vrm = gltf && gltf.userData && gltf.userData.vrm;
+      if (!vrm) throw new Error('missing VRM userData');
+
+      if (VRMUtils && typeof VRMUtils.rotateVRM0 === 'function') {
+        VRMUtils.rotateVRM0(vrm);
+      }
+      vrmScene.add(vrm.scene);
+      vrm.scene.updateMatrixWorld(true);
+
+      const getBone = (name) => {
+        if (!vrm.humanoid) return null;
+        if (typeof vrm.humanoid.getNormalizedBoneNode === 'function') return vrm.humanoid.getNormalizedBoneNode(name);
+        if (typeof vrm.humanoid.getRawBoneNode === 'function') return vrm.humanoid.getRawBoneNode(name);
+        return null;
+      };
+      vrmChestNode = getBone('chest') || getBone('upperChest') || getBone('spine');
+      vrmHeadNode = getBone('head');
+      const hipsNode = getBone('hips');
+
+      const vA = new THREE.Vector3();
+      const vB = new THREE.Vector3();
+      let focusY = 1.25;
+      let spanH = 0.65;
+      if (vrmChestNode && vrmHeadNode) {
+        vrmChestNode.getWorldPosition(vA);
+        vrmHeadNode.getWorldPosition(vB);
+        focusY = vA.y * 0.45 + vB.y * 0.55;
+        spanH = Math.max(0.45, (vB.y - vA.y) * 2.5);
+      } else if (vrmHeadNode) {
+        vrmHeadNode.getWorldPosition(vB);
+        focusY = vB.y - 0.14;
+        spanH = 0.62;
+      } else if (hipsNode) {
+        hipsNode.getWorldPosition(vA);
+        focusY = vA.y + 0.35;
+        spanH = 0.72;
+      }
+
+      vrmInstance = vrm;
+      vrmResizeFn = () => {
+        if (!vrmCanvas || !vrmRenderer || !vrmCamera) return;
+        const rect = wrap.getBoundingClientRect();
+        const w = Math.max(120, Math.round(rect.width || vrmCanvas.clientWidth || 212));
+        const h = Math.max(100, Math.round(rect.height || vrmCanvas.clientHeight || 148));
+        vrmRenderer.setSize(w, h, false);
+        const aspect = w / h;
+        vrmCamera.aspect = aspect;
+        const isCoderWide = dockMode === 'coder' || aspect >= 1.8;
+        const halfFov = (vrmCamera.fov * Math.PI) / 360;
+        const baseDist = (spanH * (isCoderWide ? 0.92 : 0.72)) / Math.tan(halfFov);
+        const aspectComp = aspect < 0.95 ? (0.95 / aspect) * 0.85 : 1.0;
+        const dist = Math.min(2.6, Math.max(0.85, baseDist * aspectComp));
+        const camY = isCoderWide ? focusY + 0.08 : focusY + 0.03;
+        vrmCamera.position.set(0, camY, dist);
+        vrmCamera.lookAt(0, isCoderWide ? focusY + 0.05 : focusY - 0.02, 0);
+        vrmCamera.updateProjectionMatrix();
+      };
+      if (typeof ResizeObserver === 'function') {
+        vrmResizeObs = new ResizeObserver(vrmResizeFn);
+        vrmResizeObs.observe(wrap);
+      }
+      window.addEventListener('resize', vrmResizeFn);
+      vrmLastTs = 0;
+      vrmActive = true;
+      vrmResizeFn();
+    } catch (_) {
+      teardownVrmFallback();
+    }
+  }
+
+  function renderVrmFrame(now) {
+    if (!vrmInstance || !vrmRenderer || !vrmScene || !vrmCamera) return;
+    const dt = vrmLastTs > 0 ? Math.min(0.1, Math.max(0.001, (now - vrmLastTs) / 1000)) : 0.016;
+    vrmLastTs = now;
+    const em = vrmInstance.expressionManager;
+    if (em) {
+      const mouthLevel = mouthOpen;
+      const ihMod = isSpeaking ? mouthLevel * (0.18 + 0.14 * Math.sin(now * 0.011)) : 0;
+      const ouMod = isSpeaking ? mouthLevel * (0.12 + 0.10 * Math.cos(now * 0.0085)) : 0;
+      em.setValue('aa', mouthLevel);
+      em.setValue('ih', Math.max(0, Math.min(1, ihMod)));
+      em.setValue('ou', Math.max(0, Math.min(1, ouMod)));
+      em.setValue('blink', mood === 'happy' ? Math.min(blinkVal, 0.2) : blinkVal);
+      const lerp = Math.min(1, dt * 8);
+      const currentMood = mood;
+      vrmMoodWeights.happy += ((currentMood === 'happy' ? 0.85 : 0) - vrmMoodWeights.happy) * lerp;
+      vrmMoodWeights.relaxed += ((currentMood === 'thinking' ? 0.65 : 0) - vrmMoodWeights.relaxed) * lerp;
+      vrmMoodWeights.surprised += ((currentMood === 'alert' ? 0.45 : 0) - vrmMoodWeights.surprised) * lerp;
+      vrmMoodWeights.angry += ((currentMood === 'alert' ? 0.3 : 0) - vrmMoodWeights.angry) * lerp;
+      em.setValue('happy', vrmMoodWeights.happy);
+      em.setValue('relaxed', vrmMoodWeights.relaxed);
+      em.setValue('surprised', vrmMoodWeights.surprised);
+      em.setValue('angry', vrmMoodWeights.angry);
+    }
+    const tSec = now * 0.001;
+    const breath = Math.sin(tSec * 1.45) * 0.018;
+    if (vrmChestNode) {
+      vrmChestNode.rotation.x = breath;
+      vrmChestNode.rotation.z = Math.sin(tSec * 0.7) * 0.01;
+    }
+    if (vrmHeadNode) {
+      const tiltTarget = mood === 'thinking' ? 0.12 : (mood === 'happy' ? -0.04 : 0);
+      vrmHeadTilt += (tiltTarget - vrmHeadTilt) * Math.min(1, dt * 5);
+      vrmHeadNode.rotation.x = breath * 0.5 + (isSpeaking ? Math.sin(tSec * 7.5) * mouthOpen * 0.035 : 0) + (mood === 'thinking' ? -0.04 : 0);
+      vrmHeadNode.rotation.y = Math.sin(tSec * 0.8) * 0.025;
+      vrmHeadNode.rotation.z = vrmHeadTilt + Math.sin(tSec * 0.9) * 0.015;
+    }
+    vrmInstance.update(dt);
+    vrmRenderer.render(vrmScene, vrmCamera);
+  }
+
   function renderLoop(now) {
     const mainC = el('pageAvatarCanvas');
-    if (mainC && mainC.offsetParent !== null) {
-      drawGhostTurtle(mainC.getContext('2d'), mainC.width, mainC.height, now, false);
-    }
     const pipC = el('pageAvatarPipCanvas');
-    if (pipC && pipC.offsetParent !== null) {
-      drawGhostTurtle(pipC.getContext('2d'), pipC.width, pipC.height, now, true);
+    const showVrm = vrmActive && vrmCanvas && vrmCanvas.offsetParent !== null;
+    const show2d = !vrmActive && mainC && mainC.offsetParent !== null;
+    const showPip = pipC && pipC.offsetParent !== null;
+    if (showVrm || show2d || showPip) {
+      sampleAudioAndBlink(now);
+      if (showVrm) renderVrmFrame(now);
+      else if (show2d) drawGhostTurtle(mainC.getContext('2d'), mainC.width, mainC.height, now, false);
+      if (showPip) drawGhostTurtle(pipC.getContext('2d'), pipC.width, pipC.height, now, true);
     }
     requestAnimationFrame(renderLoop);
   }
@@ -772,6 +988,7 @@
       }
     }).catch(() => {});
     requestAnimationFrame(renderLoop);
+    initVrmAvatar();
   }
 
   if (document.readyState === 'loading') {
