@@ -27,6 +27,7 @@
     <div id="coderJobDetail" class="sub" style="display:none;margin:0 0 8px 0;padding:8px 10px;background:var(--card2);border:1px solid var(--border);border-radius:6px;"></div>
 
     <details id="coderInspirerBox" class="hood-drawer" open style="margin-bottom:10px;">
+      <div id="inspirerDropOverlay" aria-hidden="true">📥 Drop screenshots or code/log files anywhere in Prompt Architect</div>
       <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--fg);">✨ Prompt Architect — Ask Page</summary>
       <div id="inspirerChatLog" style="min-height:190px;max-height:360px;"></div>
       <div id="inspirerAttachTray" style="display:none;flex-wrap:wrap;gap:6px;margin-top:8px;"></div>
@@ -105,4 +106,14 @@
   </div>
 
   <div id="coderFeed" style="display:flex;flex-direction:column;gap:8px;"></div>
+
+  <div id="inspirerLightbox" class="modal-backdrop" onclick="if(event.target===this)closeInspirerLightbox()">
+    <div class="modal" style="max-width:920px;padding:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <span id="inspirerLightboxMeta" class="sub" style="margin:0;"></span>
+        <button type="button" onclick="closeInspirerLightbox()">✕ Close</button>
+      </div>
+      <img id="inspirerLightboxImg" src="" alt="Screenshot preview" style="display:block;max-width:100%;max-height:75vh;margin:0 auto;border-radius:6px;border:1px solid var(--border);" />
+    </div>
+  </div>
 </div>

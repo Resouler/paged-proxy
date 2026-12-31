@@ -93,7 +93,7 @@ func resizeBilinearRGBA(src image.Image, newW, newH int) *image.RGBA {
 // and re-encodes resized images as JPEG (Quality 85).
 func DownscaleDataURL(dataURL string, maxDim int) string {
 	if maxDim <= 0 {
-		maxDim = 1024
+		maxDim = 896
 	}
 	head := dataURL
 	if len(head) > 64 {

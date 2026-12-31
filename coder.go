@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -377,18 +380,24 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 		fileListHint = "\nTop-level files: " + strings.Join(rootFiles, ", ")
 	}	
 
-	workerToolList := `You have ONLY 4 tools:
+	workerToolList := `You have ONLY 7 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
 2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
 3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
-4. patch_file(path, old_text, new_text) — replace an exact block in a file (do NOT include L<num>: prefixes).`
+4. patch_file(path, old_text, new_text) — replace a block in a file with 3-tier fuzzy matching (do NOT include L<num>: prefixes).
+5. map_symbols(path) — list compact func/type/method symbol skeletons with line ranges.
+6. who_calls_this(symbol) — search workspace source files for call sites (file:line, max 25).
+7. snap_ui(tab, url) — capture a headless Edge/Chrome screenshot (default http://127.0.0.1:8080) to inspect UI edits.`
 	if cfg.AgentMode.CoderEnableRunCmd {
-		workerToolList = `You have ONLY 5 tools:
+		workerToolList = `You have ONLY 8 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
 2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
 3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
-4. patch_file(path, old_text, new_text) — replace an exact block in a file (do NOT include L<num>: prefixes).
-5. run_cmd(command) — run a shell command in the workspace.`
+4. patch_file(path, old_text, new_text) — replace a block in a file with 3-tier fuzzy matching (do NOT include L<num>: prefixes).
+5. map_symbols(path) — list compact func/type/method symbol skeletons with line ranges.
+6. who_calls_this(symbol) — search workspace source files for call sites (file:line, max 25).
+7. snap_ui(tab, url) — capture a headless Edge/Chrome screenshot (default http://127.0.0.1:8080) to inspect UI edits.
+8. run_cmd(command) — run a shell command in the workspace.`
 	}
 	workerStyle := strings.TrimSpace(cfg.AgentMode.CoderWorkerStyle)
 	if workerStyle == "" {
@@ -468,6 +477,48 @@ Behavioral Rules:
 						"new_text": map[string]string{"type": "string", "description": "Replacement text"},
 					},
 					"required": []string{"path", "old_text", "new_text"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]interface{}{
+				"name":        "map_symbols",
+				"description": "Parse a source file into a compact symbol skeleton (func/type/method -> Lstart..Lend).",
+				"parameters": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"path": map[string]string{"type": "string", "description": "Relative file path in workspace"},
+					},
+					"required": []string{"path"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]interface{}{
+				"name":        "who_calls_this",
+				"description": "Scan workspace source files and return file:line call sites for a symbol (capped at 25).",
+				"parameters": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"symbol": map[string]string{"type": "string", "description": "Function, method, or type identifier to search"},
+					},
+					"required": []string{"symbol"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]interface{}{
+				"name":        "snap_ui",
+				"description": "Capture a headless Edge/Chrome screenshot (downscaled to max 896px) for visual UI verification.",
+				"parameters": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"tab": map[string]string{"type": "string", "description": "Optional UI tab fragment (e.g. tab6)"},
+						"url": map[string]string{"type": "string", "description": "Optional URL (default http://127.0.0.1:8080)"},
+					},
 				},
 			},
 		},
@@ -646,6 +697,7 @@ Behavioral Rules:
 			}
 			globalStep++
 			messages, _ = trimCoderMessages(messages, maxPromptChars)
+			StripOldImages(messages)
 
 			estPromptChars := 0
 			for _, m := range messages {
@@ -885,7 +937,7 @@ Behavioral Rules:
 					"tool": tc.Name,
 					"args": rawArgs,
 				})
-				output, diffPreview, ok := s.execCoderTool(ctx, workDir, tc.Name, rawArgs)
+				output, diffPreview, imageDataURL, ok := s.execCoderToolWithMedia(ctx, workDir, tc.Name, rawArgs)
 				if (tc.Name == "patch_file" || tc.Name == "replace_lines") && ok {
 					patchedThisTurn = true
 					editedThisAttempt = true
@@ -903,6 +955,15 @@ Behavioral Rules:
 					"tool_call_id": tc.ID,
 					"content":      output,
 				})
+				if imageDataURL != "" {
+					messages = append(messages, map[string]interface{}{
+						"role": "user",
+						"content": []any{
+							map[string]any{"type": "text", "text": "[snap_ui visual inspection image — verify layout, contrast, clipping, and alignment]"},
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": imageDataURL}},
+						},
+					})
+				}
 			}
 			if patchedThisTurn {
 				readOnlyStreak = 0
@@ -1271,6 +1332,10 @@ func verifyJobTask(workDir string, task JobTask, beforeHash string) string {
 	return ""
 }
 func (s *ProxyServer) execCoderTool(ctx context.Context, workDir, name, rawArgs string) (string, string, bool) {
+	out, diff, _, ok := s.execCoderToolWithMedia(ctx, workDir, name, rawArgs)
+	return out, diff, ok
+}
+func (s *ProxyServer) execCoderToolWithMedia(ctx context.Context, workDir, name, rawArgs string) (string, string, string, bool) {
 	var args map[string]interface{}
 	trimmedArgs := strings.TrimSpace(rawArgs)
 	if strings.HasPrefix(trimmedArgs, "\"") {
@@ -1280,7 +1345,7 @@ func (s *ProxyServer) execCoderTool(ctx context.Context, workDir, name, rawArgs 
 		}
 	}
 	if err := json.Unmarshal([]byte(RepairJSONString(trimmedArgs)), &args); err != nil {
-		return fmt.Sprintf("Error: invalid JSON tool arguments (%v). Ensure valid JSON with escaped newlines/quotes.", err), "", false
+		return fmt.Sprintf("Error: invalid JSON tool arguments (%v). Ensure valid JSON with escaped newlines/quotes.", err), "", "", false
 	}
 	if args == nil {
 		args = map[string]interface{}{}
@@ -1379,11 +1444,11 @@ p := getStr("path", "file_path", "filePath")
 q := getStr("query", "pattern")
 full, err := resolveSafe(p)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 		rawBytes, err := os.ReadFile(full)
 		if err != nil {
-			return "Error: " + err.Error(), "", false
+			return "Error: " + err.Error(), "", "", false
 		}
 		lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
 		re, reErr := regexp.Compile("(?i)" + q)
@@ -1414,14 +1479,14 @@ return "Error: " + err.Error(), "", false
 			}
 		}
 		if len(hits) == 0 {
-			return fmt.Sprintf("No matches for %q in %s (Total: %d lines).", q, filepath.Base(full), len(lines)), "", true
+			return fmt.Sprintf("No matches for %q in %s (Total: %d lines).", q, filepath.Base(full), len(lines)), "", "", true
 		}
 		out := fmt.Sprintf("Found %d match(es) in %s (Total: %d lines):\n%s",
 			len(hits), filepath.Base(full), len(lines), strings.Join(hits, "\n"))
 		if truncated {
 			out += "\n... (truncated at 40 matches; narrow pattern)"
 		}
-		return out, "", true
+		return out, "", "", true
 case "read_lines":
 p := getStr("path", "file_path", "filePath")
 start := getInt(1, "start_line", "offset", "start")
@@ -1443,11 +1508,11 @@ end = start + 160
 }
 full, err := resolveSafe(p)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 rawBytes, err := os.ReadFile(full)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
 total := len(lines)
@@ -1455,7 +1520,7 @@ if start < 1 {
 start = 1
 }
 if start > total {
-return fmt.Sprintf("Error: start_line %d exceeds total lines (%d) in %s", start, total, p), "", false
+return fmt.Sprintf("Error: start_line %d exceeds total lines (%d) in %s", start, total, p), "", "", false
 }
 if end > total {
 end = total
@@ -1467,92 +1532,135 @@ fmt.Fprintf(&sb, "L%d: %s\n", ln, lines[ln-1])
 rem := total - end
 fmt.Fprintf(&sb, "[File stats: %s | Total: %d lines (%d bytes) | Showing L%d–L%d | Remaining: %d lines]",
 filepath.Base(full), total, len(rawBytes), start, end, rem)
-return sb.String(), "", true
+return sb.String(), "", "", true
 case "replace_lines":
 p := getStr("path", "file_path", "filePath")
 start := getInt(0, "start_line", "start")
 end := getInt(0, "end_line", "end")
+oldText := getRawStr("old_text", "oldString", "search")
 newText := getRawStr("new_text", "newString", "replace")
 full, err := resolveSafe(p)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 info, err := os.Stat(full)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 rawBytes, err := os.ReadFile(full)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 crlf := bytes.Contains(rawBytes, []byte("\r\n"))
-lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
-if start < 1 || end < start || end > len(lines) {
-return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines).", start, end, p, len(lines)), "", false
-}
-oldNorm := strings.Join(lines[start-1:end], "\n")
+content := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
+lines := strings.Split(content, "\n")
 newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
-var repl []string
-if newNorm != "" {
-repl = strings.Split(newNorm, "\n")
+var oldNorm, updated, summaryMsg string
+if start < 1 || end < start || end > len(lines) {
+	if strings.TrimSpace(oldText) != "" {
+		oldNorm = strings.ReplaceAll(oldText, "\r\n", "\n")
+		var tier, matchErr string
+		updated, oldNorm, tier, matchErr = fuzzyReplaceBlock(content, oldNorm, newNorm)
+		if matchErr != "" {
+			return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines) and %s", start, end, p, len(lines), matchErr), "", "", false
+		}
+		summaryMsg = fmt.Sprintf("Replaced block in %s via %s fallback.", p, tier)
+	} else {
+		return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines).", start, end, p, len(lines)), "", "", false
+	}
+} else {
+	oldNorm = strings.Join(lines[start-1:end], "\n")
+	var repl []string
+	if newNorm != "" {
+		repl = strings.Split(newNorm, "\n")
+	}
+	updatedLines := append(append([]string{}, lines[:start-1]...), repl...)
+	updatedLines = append(updatedLines, lines[end:]...)
+	updated = strings.Join(updatedLines, "\n")
+	summaryMsg = fmt.Sprintf("Replaced lines L%d–L%d in %s.", start, end, p)
 }
-updatedLines := append(append([]string{}, lines[:start-1]...), repl...)
-updatedLines = append(updatedLines, lines[end:]...)
-updated := strings.Join(updatedLines, "\n")
 if crlf {
 updated = strings.ReplaceAll(updated, "\n", "\r\n")
 }
 s.pm.SnapshotFileForEdit(full)
 if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
-return fmt.Sprintf("Replaced lines L%d–L%d in %s.", start, end, p), buildMiniDiff(p, oldNorm, newNorm), true
+lintNote := verifyEditedFile(full, []byte(updated))
+return summaryMsg + lintNote, buildMiniDiff(p, oldNorm, newNorm), "", true
 case "patch_file":
 p := getStr("path", "file_path", "filePath")
 oldText := getRawStr("old_text", "oldString", "search")
 newText := getRawStr("new_text", "newString", "replace")
 full, err := resolveSafe(p)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 info, err := os.Stat(full)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 rawBytes, err := os.ReadFile(full)
 if err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
 crlf := bytes.Contains(rawBytes, []byte("\r\n"))
 content := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
 oldNorm := strings.ReplaceAll(oldText, "\r\n", "\n")
 newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
-if oldNorm == "" || !strings.Contains(content, oldNorm) {
-strippedOld := stripCoderLinePrefixes(oldNorm)
-if strippedOld != oldNorm && strippedOld != "" && strings.Contains(content, strippedOld) {
-oldNorm = strippedOld
-newNorm = stripCoderLinePrefixes(newNorm)
-} else {
-return fmt.Sprintf("Error: old_text not found verbatim in %s. Call read_lines around the target lines and copy exact text.", p), "", false
+if strippedOld := stripCoderLinePrefixes(oldNorm); strippedOld != oldNorm && strippedOld != "" {
+	oldNorm = strippedOld
+	newNorm = stripCoderLinePrefixes(newNorm)
 }
+updated, matchedOld, tier, matchErr := fuzzyReplaceBlock(content, oldNorm, newNorm)
+if matchErr != "" {
+	return fmt.Sprintf("Error: %s (%s). Call read_lines around the target lines and include 2–3 surrounding lines.", matchErr, p), "", "", false
 }
-if strings.Count(content, oldNorm) > 1 {
-return fmt.Sprintf("Error: old_text matched multiple locations in %s. Include 2–3 more surrounding lines to make it unique.", p), "", false
-}
-updated := strings.Replace(content, oldNorm, newNorm, 1)
 if crlf {
 updated = strings.ReplaceAll(updated, "\n", "\r\n")
 }
 s.pm.SnapshotFileForEdit(full)
 if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
-return "Error: " + err.Error(), "", false
+return "Error: " + err.Error(), "", "", false
 }
-diff := buildMiniDiff(p, oldNorm, newNorm)
-return fmt.Sprintf("Patched %s successfully.", p), diff, true
+lintNote := verifyEditedFile(full, []byte(updated))
+diff := buildMiniDiff(p, matchedOld, newNorm)
+return fmt.Sprintf("Patched %s successfully (match: %s).", p, tier) + lintNote, diff, "", true
+case "map_symbols":
+p := getStr("path", "file_path", "filePath")
+full, err := resolveSafe(p)
+if err != nil {
+return "Error: " + err.Error(), "", "", false
+}
+rawBytes, err := os.ReadFile(full)
+if err != nil {
+return "Error: " + err.Error(), "", "", false
+}
+out, err := mapFileSymbols(full, rawBytes)
+if err != nil {
+return "Error: " + err.Error(), "", "", false
+}
+return out, "", "", true
+case "who_calls_this":
+sym := getStr("symbol", "name", "query")
+out, err := findSymbolCallers(workDir, sym)
+if err != nil {
+return "Error: " + err.Error(), "", "", false
+}
+return out, "", "", true
+case "snap_ui":
+tab := getStr("tab")
+rawURL := getStr("url")
+shotURL, dataURL, err := captureUIScreenshot(ctx, tab, rawURL)
+if err != nil {
+return "Error: " + err.Error(), "", "", false
+}
+msg := fmt.Sprintf("Captured UI screenshot of %s (%d KB data URL, max 896px). Inspect attached image.", shotURL, len(dataURL)/1024)
+return msg, "", dataURL, true
 case "run_cmd":
 cmdStr := getStr("command", "cmd")
 if cmdStr == "" {
-return "Error: empty command", "", false
+return "Error: empty command", "", "", false
 }
 cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 defer cancel()
@@ -1569,14 +1677,398 @@ if len(res) > 3000 {
 res = res[:1500] + "\n...[truncated]...\n" + res[len(res)-1200:]
 }
 if err != nil {
-return fmt.Sprintf("Exit error (%v):\n%s", err, res), "", false
+return fmt.Sprintf("Exit error (%v):\n%s", err, res), "", "", false
 }
 if res == "" {
 res = "(ok, no output)"
 }
-return res, "", true
+return res, "", "", true
 }
-return "Error: unknown tool " + name, "", false
+return "Error: unknown tool " + name, "", "", false
+}
+
+func verifyEditedFile(full string, data []byte) string {
+	switch strings.ToLower(filepath.Ext(full)) {
+	case ".go":
+		fset := token.NewFileSet()
+		if _, err := parser.ParseFile(fset, full, data, parser.AllErrors); err != nil {
+			return "\n[verify_edit ERROR] " + err.Error()
+		}
+		return "\n[verify_edit OK] valid Go syntax"
+	case ".json":
+		var tmp any
+		if err := json.Unmarshal(data, &tmp); err != nil {
+			return "\n[verify_edit JSON ERROR] " + err.Error()
+		}
+		return "\n[verify_edit OK] valid JSON"
+	default:
+		return ""
+	}
+}
+
+func fuzzyReplaceBlock(content, oldNorm, newNorm string) (updated, matchedOld, tier, errMsg string) {
+	if strings.TrimSpace(oldNorm) == "" {
+		return "", "", "", "old_text is empty"
+	}
+	// Tier 1: exact substring match
+	if cnt := strings.Count(content, oldNorm); cnt == 1 {
+		return strings.Replace(content, oldNorm, newNorm, 1), oldNorm, "exact", ""
+	} else if cnt > 1 {
+		return "", "", "", fmt.Sprintf("old_text matched %d locations verbatim", cnt)
+	}
+
+	cLines := strings.Split(content, "\n")
+	oLines := strings.Split(oldNorm, "\n")
+	nLines := []string{}
+	if newNorm != "" {
+		nLines = strings.Split(newNorm, "\n")
+	}
+
+	// Tier 2: indentation / trailing-whitespace normalized match
+	norm := func(s string) string { return strings.TrimSpace(s) }
+	oNorm := make([]string, len(oLines))
+	for i, ln := range oLines {
+		oNorm[i] = norm(ln)
+	}
+	type span struct{ start, end int }
+	var wsHits []span
+	for i := 0; i <= len(cLines)-len(oNorm); i++ {
+		ok := true
+		for k := 0; k < len(oNorm); k++ {
+			if norm(cLines[i+k]) != oNorm[k] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			wsHits = append(wsHits, span{start: i, end: i + len(oNorm) - 1})
+		}
+	}
+	if len(wsHits) == 1 {
+		h := wsHits[0]
+		matchedOld = strings.Join(cLines[h.start:h.end+1], "\n")
+		out := append(append([]string{}, cLines[:h.start]...), nLines...)
+		out = append(out, cLines[h.end+1:]...)
+		return strings.Join(out, "\n"), matchedOld, "ws-normalized", ""
+	} else if len(wsHits) > 1 {
+		var locs []string
+		for _, h := range wsHits {
+			locs = append(locs, fmt.Sprintf("L%d..L%d", h.start+1, h.end+1))
+			if len(locs) >= 5 {
+				break
+			}
+		}
+		return "", "", "", fmt.Sprintf("old_text matched %d locations after whitespace normalization (%s)", len(wsHits), strings.Join(locs, ", "))
+	}
+
+	// Tier 3: trimmed line-anchor match (first + last non-empty lines + ordered interior check)
+	var anchors []string
+	for _, ln := range oNorm {
+		if ln != "" {
+			anchors = append(anchors, ln)
+		}
+	}
+	if len(anchors) >= 2 {
+		firstA, lastA := anchors[0], anchors[len(anchors)-1]
+		interior := anchors[1 : len(anchors)-1]
+		maxSpan := len(oLines) + 12
+		if maxSpan < 16 {
+			maxSpan = 16
+		}
+		var anchorHits []span
+		for i := 0; i < len(cLines); i++ {
+			if norm(cLines[i]) != firstA {
+				continue
+			}
+			lim := i + maxSpan
+			if lim >= len(cLines) {
+				lim = len(cLines) - 1
+			}
+			for j := i + 1; j <= lim; j++ {
+				if norm(cLines[j]) != lastA {
+					continue
+				}
+				if len(interior) == 0 {
+					if j-i <= 6 {
+						anchorHits = append(anchorHits, span{start: i, end: j})
+					}
+					break
+				}
+				pos := i + 1
+				matched := 0
+				for _, want := range interior {
+					for p := pos; p < j; p++ {
+						if norm(cLines[p]) == want {
+							matched++
+							pos = p + 1
+							break
+						}
+					}
+				}
+				if matched*10 >= len(interior)*6 {
+					anchorHits = append(anchorHits, span{start: i, end: j})
+					break
+				}
+			}
+		}
+		if len(anchorHits) == 1 {
+			h := anchorHits[0]
+			matchedOld = strings.Join(cLines[h.start:h.end+1], "\n")
+			out := append(append([]string{}, cLines[:h.start]...), nLines...)
+			out = append(out, cLines[h.end+1:]...)
+			return strings.Join(out, "\n"), matchedOld, "line-anchor", ""
+		} else if len(anchorHits) > 1 {
+			var locs []string
+			for _, h := range anchorHits {
+				locs = append(locs, fmt.Sprintf("L%d..L%d", h.start+1, h.end+1))
+				if len(locs) >= 5 {
+					break
+				}
+			}
+			return "", "", "", fmt.Sprintf("old_text matched %d ambiguous line-anchor spans (%s)", len(anchorHits), strings.Join(locs, ", "))
+		}
+	}
+
+	return "", "", "", "old_text not found (tried exact, whitespace-normalized, and line-anchor match)"
+}
+
+var (
+	symJSRe   = regexp.MustCompile(`(?m)^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z0-9_$]+)|^\s*(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*=>`)
+	symPyRe   = regexp.MustCompile(`(?m)^\s*(?:def|class)\s+([A-Za-z0-9_]+)`)
+	symHTMLRe = regexp.MustCompile(`(?i)\bid\s*=\s*"([^"]+)"|<(?:script|section|header|footer|details)\b[^>]*>`)
+	symCSSRe  = regexp.MustCompile(`(?m)^([#.@A-Za-z][^{}\n]{1,60})\s*\{`)
+)
+
+func mapFileSymbols(full string, data []byte) (string, error) {
+	const maxEntries = 45
+	ext := strings.ToLower(filepath.Ext(full))
+	var entries []string
+	truncated := false
+	add := func(s string) {
+		if len(entries) >= maxEntries {
+			truncated = true
+			return
+		}
+		entries = append(entries, s)
+	}
+	if ext == ".go" {
+		fset := token.NewFileSet()
+		af, err := parser.ParseFile(fset, full, data, parser.SkipObjectResolution)
+		if err != nil {
+			return "", fmt.Errorf("go parse error: %v", err)
+		}
+		recvName := func(expr ast.Expr) string {
+			switch t := expr.(type) {
+			case *ast.StarExpr:
+				if id, ok := t.X.(*ast.Ident); ok {
+					return "*" + id.Name
+				}
+			case *ast.Ident:
+				return t.Name
+			}
+			return ""
+		}
+		for _, decl := range af.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				sLine := fset.Position(d.Pos()).Line
+				eLine := fset.Position(d.End()).Line
+				if d.Recv != nil && len(d.Recv.List) > 0 {
+					add(fmt.Sprintf("func (%s) %s -> L%d..L%d", recvName(d.Recv.List[0].Type), d.Name.Name, sLine, eLine))
+				} else {
+					add(fmt.Sprintf("func %s -> L%d..L%d", d.Name.Name, sLine, eLine))
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range d.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok {
+						continue
+					}
+					kind := "type"
+					switch ts.Type.(type) {
+					case *ast.StructType:
+						kind = "struct"
+					case *ast.InterfaceType:
+						kind = "interface"
+					}
+					add(fmt.Sprintf("type %s %s -> L%d..L%d", ts.Name.Name, kind, fset.Position(ts.Pos()).Line, fset.Position(ts.End()).Line))
+				}
+			}
+		}
+	} else {
+		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+		var re *regexp.Regexp
+		switch ext {
+		case ".js", ".ts", ".jsx", ".tsx":
+			re = symJSRe
+		case ".py":
+			re = symPyRe
+		case ".html", ".htm":
+			re = symHTMLRe
+		case ".css":
+			re = symCSSRe
+		default:
+			re = symJSRe
+		}
+		for i, ln := range lines {
+			if re.MatchString(ln) {
+				t := strings.TrimSpace(ln)
+				if len(t) > 90 {
+					t = t[:90] + "..."
+				}
+				add(fmt.Sprintf("%s -> L%d", t, i+1))
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return fmt.Sprintf("No symbols found in %s.", filepath.Base(full)), nil
+	}
+	out := fmt.Sprintf("Symbols in %s (%d shown):\n%s", filepath.Base(full), len(entries), strings.Join(entries, "\n"))
+	if truncated {
+		out += "\n... (truncated at 45 symbols)"
+	}
+	return out, nil
+}
+
+func findSymbolCallers(workDir, symbol string) (string, error) {
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return "", fmt.Errorf("empty symbol")
+	}
+	re, reErr := regexp.Compile(`\b` + regexp.QuoteMeta(symbol) + `\b`)
+	allowedExt := map[string]bool{
+		".go": true, ".js": true, ".ts": true, ".jsx": true, ".tsx": true,
+		".py": true, ".html": true, ".htm": true, ".css": true, ".cs": true,
+		".sh": true, ".ps1": true, ".bat": true,
+	}
+	skipDir := map[string]bool{
+		"node_modules": true, "vendor": true, "dist": true,
+		"build": true, "bin": true, ".paged_proxy_undo": true,
+	}
+	var hits []string
+	truncated := false
+	err := filepath.WalkDir(workDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != workDir && (strings.HasPrefix(name, ".") || skipDir[name]) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !allowedExt[strings.ToLower(filepath.Ext(name))] {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() > 512*1024 {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(workDir, path)
+		rel = filepath.ToSlash(rel)
+		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		for i, ln := range lines {
+			matched := false
+			if reErr == nil {
+				matched = re.MatchString(ln)
+			} else {
+				matched = strings.Contains(ln, symbol)
+			}
+			if matched {
+				if len(hits) >= 25 {
+					truncated = true
+					return fs.SkipAll
+				}
+				t := strings.TrimSpace(ln)
+				if len(t) > 110 {
+					t = t[:110] + "..."
+				}
+				hits = append(hits, fmt.Sprintf("%s:%d: %s", rel, i+1, t))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(hits) == 0 {
+		return fmt.Sprintf("No call sites found for %q.", symbol), nil
+	}
+	out := fmt.Sprintf("Call sites for %q (%d shown):\n%s", symbol, len(hits), strings.Join(hits, "\n"))
+	if truncated {
+		out += "\n... (truncated at 25 matches)"
+	}
+	return out, nil
+}
+
+func captureUIScreenshot(ctx context.Context, tab, rawURL string) (string, string, error) {
+	targetURL := strings.TrimSpace(rawURL)
+	if targetURL == "" {
+		targetURL = "http://127.0.0.1:8080"
+	}
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		return "", "", fmt.Errorf("url must start with http:// or https://")
+	}
+	if t := strings.TrimSpace(tab); t != "" && !strings.Contains(targetURL, "#") {
+		targetURL += "#" + t
+	}
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		candidates = []string{
+			"msedge", "msedge.exe", "chrome", "chrome.exe",
+			`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+			`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+			`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+			`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
+		}
+	} else {
+		candidates = []string{"chromium", "chromium-browser", "google-chrome", "microsoft-edge"}
+	}
+	browserPath := ""
+	for _, c := range candidates {
+		if filepath.IsAbs(c) {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				browserPath = c
+				break
+			}
+			continue
+		}
+		if p, err := exec.LookPath(c); err == nil {
+			browserPath = p
+			break
+		}
+	}
+	if browserPath == "" {
+		return "", "", fmt.Errorf("no headless browser (msedge/chrome/chromium) found")
+	}
+	tmp, err := os.CreateTemp("", "snap_ui_*.png")
+	if err != nil {
+		return "", "", err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpPath)
+
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, browserPath, "--headless", "--disable-gpu", "--window-size=1280,820", "--screenshot="+tmpPath, targetURL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", "", fmt.Errorf("headless screenshot failed: %v (%s)", err, truncateRunes(strings.TrimSpace(string(out)), 200))
+	}
+	imgBytes, err := os.ReadFile(tmpPath)
+	if err != nil || len(imgBytes) == 0 {
+		return "", "", fmt.Errorf("screenshot output missing or empty")
+	}
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(imgBytes)
+	return targetURL, DownscaleDataURL(dataURL, 896), nil
 }
 func buildMiniDiff(path, oldText, newText string) string {
 var sb strings.Builder
@@ -1908,7 +2400,7 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 			userText += attachBuf.String()
 		}
 		if imgURL != "" {
-			scaledURL := DownscaleDataURL(imgURL, 1024)
+			scaledURL := DownscaleDataURL(imgURL, 896)
 			mmContent := []any{
 				map[string]any{"type": "text", "text": userText},
 				map[string]any{"type": "image_url", "image_url": map[string]any{"url": scaledURL}},
@@ -1925,7 +2417,7 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	StripOldImages(msgs)
-	DownscaleMessageImages(msgs, 1024)
+	DownscaleMessageImages(msgs, 896)
 
 	maxTokens := cfg.AgentMode.CoderPlannerMaxTokens
 	if maxTokens <= 0 {

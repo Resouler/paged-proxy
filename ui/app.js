@@ -1075,10 +1075,14 @@ function renderInspirerAttachTray() {
   if (!tray) return;
   const pills = [];
   if (inspirerAttachedImage) {
+    const dims = (inspirerAttachedImage.width && inspirerAttachedImage.height)
+      ? ` · ${inspirerAttachedImage.width}×${inspirerAttachedImage.height}`
+      : '';
+    const toks = inspirerAttachedImage.estTokens ? ` (~${inspirerAttachedImage.estTokens} vision toks)` : '';
     pills.push(
       `<div style="display:inline-flex;align-items:center;gap:6px;background:var(--card2);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font-size:11px;">` +
-      `<img src="${escapeHtml(inspirerAttachedImage.dataUrl)}" alt="attachment" style="width:24px;height:24px;object-fit:cover;border-radius:4px;border:1px solid var(--border);" />` +
-      `<span>${escapeHtml(inspirerAttachedImage.name)}</span>` +
+      `<img src="${escapeHtml(inspirerAttachedImage.dataUrl)}" alt="attachment" title="Click to preview" onclick="openInspirerLightbox()" style="width:24px;height:24px;object-fit:cover;border-radius:4px;border:1px solid var(--border);cursor:zoom-in;" />` +
+      `<span>🖼️ ${escapeHtml(inspirerAttachedImage.name)}${escapeHtml(dims + toks)}</span>` +
       `<button type="button" style="padding:0 5px;font-size:10px;" onclick="removeInspirerImage()">✕</button>` +
       `</div>`
     );
@@ -1100,6 +1104,23 @@ function renderInspirerAttachTray() {
   tray.innerHTML = pills.join('');
 }
 
+function openInspirerLightbox() {
+  if (!inspirerAttachedImage || !$('inspirerLightbox') || !$('inspirerLightboxImg')) return;
+  $('inspirerLightboxImg').src = inspirerAttachedImage.dataUrl;
+  if ($('inspirerLightboxMeta')) {
+    const dims = (inspirerAttachedImage.width && inspirerAttachedImage.height)
+      ? ` · ${inspirerAttachedImage.width}×${inspirerAttachedImage.height}`
+      : '';
+    const toks = inspirerAttachedImage.estTokens ? ` (~${inspirerAttachedImage.estTokens} vision toks)` : '';
+    $('inspirerLightboxMeta').textContent = `🖼️ ${inspirerAttachedImage.name}${dims}${toks}`;
+  }
+  $('inspirerLightbox').classList.add('open');
+}
+
+function closeInspirerLightbox() {
+  if ($('inspirerLightbox')) $('inspirerLightbox').classList.remove('open');
+}
+
 function removeInspirerImage() {
   inspirerAttachedImage = null;
   renderInspirerAttachTray();
@@ -1116,18 +1137,54 @@ function clearInspirerAttachments() {
   renderInspirerAttachTray();
 }
 
+function resizeImageToDataURL(file, maxDim = 896, quality = 0.85) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawUrl) { resolve(null); return; }
+      const img = new Image();
+      img.onload = () => {
+        let w = img.naturalWidth || img.width || 1;
+        let h = img.naturalHeight || img.height || 1;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.max(1, Math.round((h * maxDim) / w));
+            w = maxDim;
+          } else {
+            w = Math.max(1, Math.round((w * maxDim) / h));
+            h = maxDim;
+          }
+        }
+        let outUrl = rawUrl;
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          outUrl = canvas.toDataURL('image/jpeg', quality);
+        } catch (_) {}
+        const estTokens = Math.ceil((w * h) / (28 * 28));
+        resolve({ dataUrl: outUrl, width: w, height: h, estTokens });
+      };
+      img.onerror = () => resolve({ dataUrl: rawUrl, width: 0, height: 0, estTokens: 0 });
+      img.src = rawUrl;
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
+
 function handleInspirerAttachFiles(fileList) {
   const files = Array.from(fileList || []);
   for (const file of files) {
     if (file.type && file.type.startsWith('image/')) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          inspirerAttachedImage = { name: file.name || 'screenshot.png', dataUrl: reader.result };
-          renderInspirerAttachTray();
-        }
-      };
-      reader.readAsDataURL(file);
+      resizeImageToDataURL(file, 896, 0.85).then((res) => {
+        if (!res) return;
+        inspirerAttachedImage = { name: file.name || 'screenshot.jpg', ...res };
+        renderInspirerAttachTray();
+      });
     } else {
       const reader = new FileReader();
       reader.onload = () => {
@@ -1146,36 +1203,58 @@ function handleInspirerAttachFiles(fileList) {
 
 function initInspirerAttachHandlers() {
   const inp = $('inspirerInput');
-  if (!inp) return;
-  inp.addEventListener('paste', (e) => {
-    const items = e.clipboardData && e.clipboardData.items;
-    if (!items) return;
-    const imgFiles = [];
-    for (const it of items) {
-      if (it.type && it.type.startsWith('image/')) {
-        const f = it.getAsFile();
-        if (f) imgFiles.push(f);
+  const box = $('coderInspirerBox');
+  if (inp) {
+    inp.addEventListener('paste', (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const imgFiles = [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) imgFiles.push(f);
+        }
       }
-    }
-    if (imgFiles.length) {
+      if (imgFiles.length) {
+        e.preventDefault();
+        handleInspirerAttachFiles(imgFiles);
+        toast('Screenshot attached.');
+      }
+    });
+  }
+  if (box) {
+    let dragDepth = 0;
+    const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+    box.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
       e.preventDefault();
-      handleInspirerAttachFiles(imgFiles);
-      toast('Screenshot attached.');
-    }
-  });
-  inp.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    inp.style.borderColor = 'var(--accent)';
-  });
-  inp.addEventListener('dragleave', () => {
-    inp.style.borderColor = '';
-  });
-  inp.addEventListener('drop', (e) => {
-    e.preventDefault();
-    inp.style.borderColor = '';
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-      handleInspirerAttachFiles(e.dataTransfer.files);
-    }
+      dragDepth++;
+      box.classList.add('drag-active');
+    });
+    box.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      box.classList.add('drag-active');
+    });
+    box.addEventListener('dragleave', (e) => {
+      if (!hasFiles(e)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) box.classList.remove('drag-active');
+    });
+    box.addEventListener('drop', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      box.classList.remove('drag-active');
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        box.open = true;
+        handleInspirerAttachFiles(e.dataTransfer.files);
+      }
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeInspirerLightbox();
   });
 }
 
