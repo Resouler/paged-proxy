@@ -371,7 +371,7 @@
       setSnippet('No audio captured.', '', 'neutral');
       return;
     }
-    let maxAmp = 0; for (const c of recChunks) { for (let i = 0; i < c.length; i += 4) { const a = Math.abs(c[i]); if (a > maxAmp) maxAmp = a; } } if (maxAmp < 0.008) { recChunks = []; setSnippet('Mic silent - check Chrome URL bar mic icon.', '', 'alert'); return; }
+    let maxAmp = 0; for (const c of recChunks) { for (let i = 0; i < c.length; i += 4) { const a = Math.abs(c[i]); if (a > maxAmp) maxAmp = a; } } if (maxAmp < 0.008) { recChunks = []; setSnippet('Mic silent - check Chrome URL bar mic icon.', '', 'alert'); return; } const wavBlob = encodeWav16k(recChunks, recSampleRate);
     recChunks = [];
     setSnippet('Transcribing voice...', '', 'thinking');
 
