@@ -667,13 +667,7 @@ a:hover { text-decoration: underline; }
   }
 }
 
-.page-avatar-stage.dock-coder {
-  position: relative;
-  width: 100%;
-  height: 460px;
-  margin-bottom: 4px;
-  z-index: 1;
-}
+.page-avatar-stage.dock-coder { position: relative; width: calc(100% - 24px); max-width: 100%; height: 460px; margin: 0 auto 12px auto; z-index: 1; box-sizing: border-box; }
 
 .page-avatar-stage.pa-minimized {
   top: auto !important;
