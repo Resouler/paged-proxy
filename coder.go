@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type JobTask struct {
@@ -1694,18 +1695,25 @@ return msgs, trimmed
 
 type coderInspireMsg struct {
 	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type coderAttachedFile struct {
+	Name    string `json:"name"`
 	Content string `json:"content"`
 }
 
 type coderInspireReq struct {
-	Repo           string            `json:"repo"`
-	Model          string            `json:"model"`
-	TargetNode     string            `json:"target_node"`
-	Purpose        string            `json:"purpose"`
-	LastRunSummary string            `json:"last_run_summary"`
-	Messages       []coderInspireMsg `json:"messages"`
-	SystemPrompt   string            `json:"system_prompt,omitempty"`
-	Temperature    *float64          `json:"temperature,omitempty"`
+	Repo           string              `json:"repo"`
+	Model          string              `json:"model"`
+	TargetNode     string              `json:"target_node"`
+	Purpose        string              `json:"purpose"`
+	LastRunSummary string              `json:"last_run_summary"`
+	Messages       []coderInspireMsg   `json:"messages"`
+	SystemPrompt   string              `json:"system_prompt,omitempty"`
+	Temperature    *float64            `json:"temperature,omitempty"`
+	ImageDataURL   string              `json:"image_data_url,omitempty"`
+	AttachedFiles  []coderAttachedFile `json:"attached_files,omitempty"`
 }
 
 var (
@@ -1821,7 +1829,7 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 				lastUser := ""
 				for i := len(req.Messages) - 1; i >= 0; i-- {
 					if strings.EqualFold(req.Messages[i].Role, "user") {
-						lastUser = req.Messages[i].Content
+						lastUser = extractText(req.Messages[i].Content)
 						break
 					}
 				}
@@ -1841,18 +1849,83 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		sysPrompt = override
 	}
 
-	msgs := make([]map[string]string, 0, len(req.Messages)+1)
-	msgs = append(msgs, map[string]string{"role": "system", "content": sysPrompt})
+	msgs := make([]map[string]any, 0, len(req.Messages)+2)
+	msgs = append(msgs, map[string]any{"role": "system", "content": sysPrompt})
 	for _, m := range req.Messages {
-		if strings.TrimSpace(m.Content) == "" {
+		text := strings.TrimSpace(extractText(m.Content))
+		if text == "" && !contentHasImageURL(m.Content) {
 			continue
 		}
 		role := strings.TrimSpace(m.Role)
 		if role == "" {
 			role = "user"
 		}
-		msgs = append(msgs, map[string]string{"role": role, "content": m.Content})
+		msgs = append(msgs, map[string]any{"role": role, "content": m.Content})
 	}
+
+	var attachBuf strings.Builder
+	if len(req.AttachedFiles) > 0 {
+		remaining := 16000
+		for _, f := range req.AttachedFiles {
+			if remaining <= 0 {
+				break
+			}
+			name := strings.TrimSpace(f.Name)
+			if name == "" {
+				name = "attachment.txt"
+			}
+			header := fmt.Sprintf("\n\n=== ATTACHED FILE: %s ===\n", name)
+			content := f.Content
+			if len(header)+len(content) > remaining {
+				avail := remaining - len(header)
+				if avail <= 0 {
+					break
+				}
+				for avail > 0 && !utf8.RuneStart(content[avail]) {
+					avail--
+				}
+				content = content[:avail] + "\n...[truncated]"
+			}
+			attachBuf.WriteString(header)
+			attachBuf.WriteString(content)
+			remaining -= len(header) + len(content)
+		}
+	}
+
+	if imgURL := strings.TrimSpace(req.ImageDataURL); imgURL != "" || attachBuf.Len() > 0 {
+		lastUserIdx := -1
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if role, _ := msgs[i]["role"].(string); strings.EqualFold(role, "user") {
+				lastUserIdx = i
+				break
+			}
+		}
+		userText := ""
+		if lastUserIdx >= 0 {
+			userText = extractText(msgs[lastUserIdx]["content"])
+		}
+		if attachBuf.Len() > 0 {
+			userText += attachBuf.String()
+		}
+		if imgURL != "" {
+			scaledURL := DownscaleDataURL(imgURL, 1024)
+			mmContent := []any{
+				map[string]any{"type": "text", "text": userText},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": scaledURL}},
+			}
+			if lastUserIdx >= 0 {
+				msgs[lastUserIdx]["content"] = mmContent
+			} else {
+				msgs = append(msgs, map[string]any{"role": "user", "content": mmContent})
+			}
+		} else if lastUserIdx >= 0 {
+			replaceTextPreservingImages(msgs[lastUserIdx], userText)
+		} else {
+			msgs = append(msgs, map[string]any{"role": "user", "content": strings.TrimSpace(userText)})
+		}
+	}
+	StripOldImages(msgs)
+	DownscaleMessageImages(msgs, 1024)
 
 	maxTokens := cfg.AgentMode.CoderPlannerMaxTokens
 	if maxTokens <= 0 {

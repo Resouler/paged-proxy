@@ -359,7 +359,7 @@ func collectUserDocsAndScrub(msgs []interface{}, parsed []ChatMessage, pageChars
 			docText, priorQ := separateDocAndQuestion(msgText, pageChars)
 			docs = append(docs, docText)
 			if m, ok := msgs[i].(map[string]interface{}); ok {
-				m["content"] = fmt.Sprintf("[Large document (%d chars) attached earlier for query: %s]", len(docText), priorQ)
+				replaceTextPreservingImages(m, fmt.Sprintf("[Large document (%d chars) attached earlier for query: %s]", len(docText), priorQ))
 			}
 		}
 	}

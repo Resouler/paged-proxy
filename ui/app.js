@@ -14,6 +14,8 @@ let coderTraceMeta = { repo: '', model: '', prompt: '', startedAt: '' };
 let coderJobs = [];
 let coderSelectedJobId = '';
 let inspirerMessages = [];
+let inspirerAttachedImage = null;
+let inspirerAttachedFiles = [];
 let lastMasterPrompt = '';
 let pendingTurtlePatch = null;
 
@@ -1047,7 +1049,8 @@ function renderInspirerChat() {
     const isUser = m.role === 'user';
     const bg = isUser ? 'rgba(47,129,247,0.14)' : 'rgba(63,185,80,0.10)';
     const lbl = isUser ? 'You' : 'Page Architect 🐢';
-    return `<div style="background:${bg};border:1px solid var(--border);border-radius:6px;padding:6px 8px;white-space:pre-wrap;"><strong>${lbl}:</strong> ${escapeHtml(m.content)}</div>`;
+    const extra = m.attachNote ? `\n<span style="font-size:11px;color:var(--muted);">${escapeHtml(m.attachNote)}</span>` : '';
+    return `<div style="background:${bg};border:1px solid var(--border);border-radius:6px;padding:6px 8px;white-space:pre-wrap;"><strong>${lbl}:</strong> ${escapeHtml(m.content)}${extra}</div>`;
   }).join('');
   log.scrollTop = log.scrollHeight;
 }
@@ -1060,8 +1063,125 @@ function attachLastRunToInspirer() {
   inp.focus();
 }
 
+function formatBytesCompact(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderInspirerAttachTray() {
+  const tray = $('inspirerAttachTray');
+  if (!tray) return;
+  const pills = [];
+  if (inspirerAttachedImage) {
+    pills.push(
+      `<div style="display:inline-flex;align-items:center;gap:6px;background:var(--card2);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font-size:11px;">` +
+      `<img src="${escapeHtml(inspirerAttachedImage.dataUrl)}" alt="attachment" style="width:24px;height:24px;object-fit:cover;border-radius:4px;border:1px solid var(--border);" />` +
+      `<span>${escapeHtml(inspirerAttachedImage.name)}</span>` +
+      `<button type="button" style="padding:0 5px;font-size:10px;" onclick="removeInspirerImage()">✕</button>` +
+      `</div>`
+    );
+  }
+  inspirerAttachedFiles.forEach((f, idx) => {
+    pills.push(
+      `<div style="display:inline-flex;align-items:center;gap:6px;background:var(--card2);border:1px solid var(--border);border-radius:6px;padding:3px 8px;font-size:11px;">` +
+      `<span>📄 ${escapeHtml(f.name)} (${escapeHtml(formatBytesCompact(f.size))})</span>` +
+      `<button type="button" style="padding:0 5px;font-size:10px;" onclick="removeInspirerFile(${idx})">✕</button>` +
+      `</div>`
+    );
+  });
+  if (!pills.length) {
+    tray.style.display = 'none';
+    tray.innerHTML = '';
+    return;
+  }
+  tray.style.display = 'flex';
+  tray.innerHTML = pills.join('');
+}
+
+function removeInspirerImage() {
+  inspirerAttachedImage = null;
+  renderInspirerAttachTray();
+}
+
+function removeInspirerFile(idx) {
+  inspirerAttachedFiles.splice(idx, 1);
+  renderInspirerAttachTray();
+}
+
+function clearInspirerAttachments() {
+  inspirerAttachedImage = null;
+  inspirerAttachedFiles = [];
+  renderInspirerAttachTray();
+}
+
+function handleInspirerAttachFiles(fileList) {
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    if (file.type && file.type.startsWith('image/')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          inspirerAttachedImage = { name: file.name || 'screenshot.png', dataUrl: reader.result };
+          renderInspirerAttachTray();
+        }
+      };
+      reader.readAsDataURL(file);
+    } else {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = typeof reader.result === 'string' ? reader.result : '';
+        inspirerAttachedFiles.push({
+          name: file.name || 'attachment.txt',
+          content: text.slice(0, 64000),
+          size: file.size || text.length
+        });
+        renderInspirerAttachTray();
+      };
+      reader.readAsText(file);
+    }
+  }
+}
+
+function initInspirerAttachHandlers() {
+  const inp = $('inspirerInput');
+  if (!inp) return;
+  inp.addEventListener('paste', (e) => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    const imgFiles = [];
+    for (const it of items) {
+      if (it.type && it.type.startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) imgFiles.push(f);
+      }
+    }
+    if (imgFiles.length) {
+      e.preventDefault();
+      handleInspirerAttachFiles(imgFiles);
+      toast('Screenshot attached.');
+    }
+  });
+  inp.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    inp.style.borderColor = 'var(--accent)';
+  });
+  inp.addEventListener('dragleave', () => {
+    inp.style.borderColor = '';
+  });
+  inp.addEventListener('drop', (e) => {
+    e.preventDefault();
+    inp.style.borderColor = '';
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      handleInspirerAttachFiles(e.dataTransfer.files);
+    }
+  });
+}
+
 function clearInspirerChat() {
   inspirerMessages = [];
+  clearInspirerAttachments();
   lastMasterPrompt = '';
   renderInspirerChat();
   if ($('inspirerActions')) $('inspirerActions').style.display = 'none';
@@ -1069,6 +1189,8 @@ function clearInspirerChat() {
 
 function loadMasterPrompt(runNow) {
   if (!lastMasterPrompt) return;
+  const drawer = $('coderMasterDrawer');
+  if (drawer) drawer.open = true;
   $('coderPromptInput').value = lastMasterPrompt;
   try { localStorage.setItem('coderPromptDraft', lastMasterPrompt); } catch (_) {}
   if (runNow) startCoderRun();
@@ -1078,9 +1200,17 @@ function loadMasterPrompt(runNow) {
 async function sendInspirerMsg() {
   const inp = $('inspirerInput');
   const text = inp ? inp.value.trim() : '';
-  if (!text) return;
-  inp.value = '';
-  inspirerMessages.push({ role: 'user', content: text });
+  const attachedImg = inspirerAttachedImage;
+  const attachedFiles = inspirerAttachedFiles.slice();
+  if (!text && !attachedImg && !attachedFiles.length) return;
+  if (inp) inp.value = '';
+  const attachLabels = [];
+  if (attachedImg) attachLabels.push('🖼️ ' + attachedImg.name);
+  for (const f of attachedFiles) attachLabels.push('📄 ' + f.name);
+  const msgContent = text || 'Analyze the attached item(s).';
+  const attachNote = attachLabels.length ? `[${attachLabels.join(' · ')}]` : '';
+  clearInspirerAttachments();
+  inspirerMessages.push({ role: 'user', content: msgContent, attachNote });
   renderInspirerChat();
   const repo = ($('coderRepoSelect') && $('coderRepoSelect').value) || '';
   const model = ($('coderModelInput') && $('coderModelInput').value) || 'bonsai';
@@ -1088,7 +1218,7 @@ async function sendInspirerMsg() {
   const system_prompt = ($('architectSysPrompt') && $('architectSysPrompt').value.trim()) || '';
   const tempRaw = $('architectTemp') ? parseFloat($('architectTemp').value) : NaN;
   if (typeof window.setMatrixThinking === 'function') {
-    window.setMatrixThinking(true, text);
+    window.setMatrixThinking(true, msgContent);
   }
   if (typeof window.tamaSetThinking === 'function') window.tamaSetThinking(true);
   try {
@@ -1098,8 +1228,10 @@ async function sendInspirerMsg() {
       target_node,
       purpose: 'architect',
       last_run_summary: buildLastCoderRunSummary(),
-      messages: inspirerMessages
+      messages: inspirerMessages.map(m => ({ role: m.role, content: m.content }))
     };
+    if (attachedImg && attachedImg.dataUrl) payload.image_data_url = attachedImg.dataUrl;
+    if (attachedFiles.length) payload.attached_files = attachedFiles.map(f => ({ name: f.name, content: f.content }));
     if (system_prompt) payload.system_prompt = system_prompt;
     if (Number.isFinite(tempRaw)) payload.temperature = tempRaw;
     const r = await fetch('/v1/coder/inspire', {
@@ -1930,6 +2062,7 @@ function refreshAll() {
 syncHotPlugBadge();
 initPageTamagotchi();
 initCoderPromptDraft();
+initInspirerAttachHandlers();
 loadConfig();
 loadBlockStudio();
 loadRepos().then(restoreCoderLastRun);

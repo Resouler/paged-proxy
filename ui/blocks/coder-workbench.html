@@ -29,8 +29,11 @@
     <details id="coderInspirerBox" class="hood-drawer" open style="margin-bottom:10px;">
       <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--fg);">✨ Prompt Architect — Ask Page</summary>
       <div id="inspirerChatLog" style="min-height:190px;max-height:360px;"></div>
+      <div id="inspirerAttachTray" style="display:none;flex-wrap:wrap;gap:6px;margin-top:8px;"></div>
       <div class="row" style="margin-top:8px;">
         <input id="inspirerInput" type="text" style="flex:1;" placeholder="Describe your coding goal and Page will architect a surgical prompt..." onkeydown="if(event.key==='Enter'){event.preventDefault();sendInspirerMsg();}" />
+        <input type="file" id="inspirerAttachInput" multiple accept="image/*,.go,.html,.js,.css,.json,.md,.txt,.log,.py,.cs,.patch,.yaml,.yml,.toml,.sh,.bat,.ps1" style="display:none;" onchange="handleInspirerAttachFiles(this.files);this.value='';" />
+        <button type="button" onclick="document.getElementById('inspirerAttachInput').click()">📎 Attach</button>
         <button class="primary" onclick="sendInspirerMsg()">Send</button>
         <button onclick="attachLastRunToInspirer()">Attach Last Run</button>
         <button onclick="clearInspirerChat()">Clear</button>
@@ -53,9 +56,11 @@
       </details>
     </details>
 
-    <textarea id="coderPromptInput" rows="7" style="min-height:210px;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
+    <details id="coderMasterDrawer" class="hood-drawer" open>
+      <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--fg);">🎯 Master Prompt — Direct 8GB Coder Execution</summary>
+      <textarea id="coderPromptInput" rows="7" style="min-height:210px;" placeholder="Describe the coding task to execute inside the workspace..."></textarea>
 
-    <details id="coderUnderHood" class="hood-drawer" style="margin-top:10px;">
+      <details id="coderUnderHood" class="hood-drawer" style="margin-top:8px;">
       <summary style="color:var(--muted);">⚙️ Under the Hood — 2-Tier Coder Prompt &amp; Engine Tuning</summary>
       <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
         <div class="row">
@@ -95,6 +100,7 @@
           <span class="sub" id="coderTuningMsg" style="margin:0;"></span>
         </div>
       </div>
+      </details>
     </details>
   </div>
 

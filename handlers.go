@@ -1670,6 +1670,12 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 	beURL, fallbackURL, apiKey, _, prof := s.resolveRoute(cfg, parsed.Model)
 
 	if cfg.V3Part2.PassthroughMode || prof.FastPath {
+		if bytes.Contains(bodyBytes, []byte("image_url")) {
+			sanitizeOutboundGeneric(generic)
+			if b, mErr := json.Marshal(generic); mErr == nil {
+				bodyBytes = b
+			}
+		}
 		s.setPhase("FastPath", parsed.Model, beURL, 0)
 		q := s.queueForBackend(beURL)
 		if !q.Acquire(r.Context()) {
@@ -1782,11 +1788,11 @@ func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, flusher http.Fl
 			if len(hits) > 0 {
 				merged := cfg.MergePromptPrefix + "\n\n" + strings.Join(hits, "\n\n") + "\n\nUser Question: " + question
 				if lastMsg, ok := msgs[lastIdx].(map[string]interface{}); ok {
-					lastMsg["content"] = merged
+					replaceTextPreservingImages(lastMsg, merged)
 				}
 			} else if hasCurrentDoc {
 				if lastMsg, ok := msgs[lastIdx].(map[string]interface{}); ok {
-					lastMsg["content"] = "No exact matches were found across the document pages for: " + question
+					replaceTextPreservingImages(lastMsg, "No exact matches were found across the document pages for: "+question)
 				}
 			}
 		}
@@ -1891,7 +1897,7 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flushe
 			for i := len(msgs) - 1; i >= 0; i-- {
 				if m, ok := msgs[i].(map[string]interface{}); ok {
 					if role, _ := m["role"].(string); strings.EqualFold(role, "user") {
-						m["content"] = "[Recalled Context]\n" + match.Snippet + "\n\n" + extractText(m["content"])
+						replaceTextPreservingImages(m, "[Recalled Context]\n"+match.Snippet+"\n\n"+extractText(m["content"]))
 						break
 					}
 				}
@@ -2055,7 +2061,9 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, flusher http.Flushe
 
 func sanitizeOutboundGeneric(generic map[string]interface{}) {
 	if rawMsgs, ok := generic["messages"].([]interface{}); ok && len(rawMsgs) > 0 {
-		generic["messages"] = normalizeSingleLeadingSystem(rawMsgs)
+		rawMsgs = normalizeSingleLeadingSystem(rawMsgs)
+		ProcessOutboundImages(rawMsgs, 1024)
+		generic["messages"] = rawMsgs
 	}
 }
 
