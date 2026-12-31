@@ -715,11 +715,11 @@
     const swayX = Math.cos(tSec * 0.85) * 0.022;
     const speakLift = isSpeaking ? mouthOpen * 0.05 : 0;
     if (vrmLeftUpperArm) {
-      vrmLeftUpperArm.rotation.z = 1.15 + swayZ;
+      vrmLeftUpperArm.rotation.z = -1.18 - swayZ;
       vrmLeftUpperArm.rotation.x = 0.08 + swayX - speakLift;
     }
     if (vrmRightUpperArm) {
-      vrmRightUpperArm.rotation.z = -1.15 - swayZ;
+      vrmRightUpperArm.rotation.z = 1.18 + swayZ;
       vrmRightUpperArm.rotation.x = 0.08 + swayX - speakLift;
     }
     if (vrmLeftLowerArm) {
@@ -989,7 +989,8 @@
       }
       if (showPip) drawGhostTurtle(pipC.getContext('2d'), pipC.width, pipC.height, now, true);
     }
-    requestAnimationFrame(renderLoop);
+    function centerAvatarInGutter(){const s=document.getElementById('pageAvatarStage'),w=document.querySelector('.wrap');if(!s||!w)return;const m=s.getAttribute('data-dock')||'left';if((m!=='left'&&m!=='right')||window.innerWidth<1360){s.style.left='';s.style.right='';return;}const g=Math.max(0,(window.innerWidth-w.offsetWidth)/2);const off=Math.max(12,Math.round((g-s.offsetWidth)/2));if(m==='left'){s.style.left=off+'px';s.style.right='auto';}else{s.style.right=off+'px';s.style.left='auto';}} window.addEventListener('resize',centerAvatarInGutter); setTimeout(centerAvatarInGutter,60);
+requestAnimationFrame(renderLoop);
   }
 
   async function loadMemory() {
@@ -1134,7 +1135,8 @@
         setSnippet('Offline audio awaiting audio_bin/ binaries (0.00 GB VRAM).', '', 'neutral');
       }
     }).catch(() => {});
-    requestAnimationFrame(renderLoop);
+    function centerAvatarInGutter(){const s=document.getElementById('pageAvatarStage'),w=document.querySelector('.wrap');if(!s||!w)return;const m=s.getAttribute('data-dock')||'left';if((m!=='left'&&m!=='right')||window.innerWidth<1360){s.style.left='';s.style.right='';return;}const g=Math.max(0,(window.innerWidth-w.offsetWidth)/2);const off=Math.max(12,Math.round((g-s.offsetWidth)/2));if(m==='left'){s.style.left=off+'px';s.style.right='auto';}else{s.style.right=off+'px';s.style.left='auto';}} window.addEventListener('resize',centerAvatarInGutter); setTimeout(centerAvatarInGutter,60);
+requestAnimationFrame(renderLoop);
     initVrmAvatar();
   }
 
