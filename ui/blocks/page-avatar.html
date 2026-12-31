@@ -28,7 +28,7 @@
         <div class="pa-controls">
           <button type="button" id="pageAvatarPTTBtn" class="pa-ptt-btn" title="Hold to Talk (mic -> Whisper -> Ask Page -> Piper)">🎙️ Hold to Talk</button>
           <button type="button" id="pageAvatarVoiceBtn" onclick="pageAvatarCycleVoiceMode()" title="Cycle Voice Output Mode">Offline CPU</button>
-          <select id="pageAvatarMicSelect" title="Select Microphone" onchange="try{localStorage.setItem('page_avatar_mic_id',this.value);}catch(_){}" style="max-width:110px;font-size:11px;padding:3px 5px;"><option value="">Default Mic</option></select><button type="button" id="pageAvatarMemBtn" onclick="pageAvatarToggleMemory()" title="Open Workshop Memory Drawer">🧠 Memory</button>
+          <button type="button" id="pageAvatarMemBtn" onclick="pageAvatarToggleMemory()" title="Open Workshop Memory Drawer">🧠 Memory</button>
         </div>
       </div>
     </div>
@@ -330,14 +330,14 @@
       return;
     }
     try {
-      if(ev&&ev.target&&ev.target.setPointerCapture&&ev.pointerId!=null){try{ev.target.setPointerCapture(ev.pointerId);}catch(_){}} recStream = await navigator.mediaDevices.getUserMedia({ audio: (el('pageAvatarMicSelect')&&el('pageAvatarMicSelect').value ? { deviceId: { exact: el('pageAvatarMicSelect').value }, echoCancellation: true, noiseSuppression: true, autoGainControl: true } : { echoCancellation: true, noiseSuppression: true, autoGainControl: true }) });
+      if(ev&&ev.target&&ev.target.setPointerCapture&&ev.pointerId!=null){try{ev.target.setPointerCapture(ev.pointerId);}catch(_){}} recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const Ctx = window.AudioContext || window.webkitAudioContext;
       recCtx = new Ctx();
       recSampleRate = recCtx.sampleRate || 16000;
       const src = recCtx.createMediaStreamSource(recStream);
       recProc = recCtx.createScriptProcessor(4096, 1, 1);
       recChunks = [];
-      recProc.onaudioprocess = (e) => { if (!isRecording) return; const ch = e.inputBuffer.getChannelData(0); recChunks.push(new Float32Array(ch)); let rms = 0; for (let i = 0; i < ch.length; i += 8) rms += ch[i]*ch[i]; rms = Math.sqrt(rms / (ch.length/8)); const bars = Math.min(6, Math.round(rms * 45)); const b1 = el('pageAvatarPTTBtn'); if (b1) b1.textContent = '🔴 ' + '█'.repeat(bars) + '░'.repeat(6 - bars); };
+      recProc.onaudioprocess = (e) => { if (!isRecording) return; const ch = e.inputBuffer.getChannelData(0); recChunks.push(new Float32Array(ch)); let rms = 0; for (let i = 0; i < ch.length; i += 8) rms += ch[i]*ch[i]; rms = Math.sqrt(rms / (ch.length/8)); const bars = Math.min(6, Math.round(rms * 45)); const b1 = el('pageAvatarPTTBtn'); if (b1) b1.textContent = 'REC ' + '|'.repeat(bars) + '.'.repeat(6 - bars); };
       src.connect(recProc);
       recProc.connect(recCtx.destination);
       isRecording = true;
@@ -345,7 +345,7 @@
       setSnippet('Listening... release to send.', '', 'thinking');
       const b1 = el('pageAvatarPTTBtn');
       const b2 = el('pageAvatarPipPTTBtn');
-      if (b1) { b1.classList.add('recording'); b1.textContent = '🔴 Listening...'; }
+      if (b1) { b1.classList.add('recording'); b1.textContent = 'REC Listening...'; }
       if (b2) b2.classList.add('recording');
     } catch (e) {
       setSnippet('Mic denied: ' + e.message, '', 'alert');
@@ -357,7 +357,7 @@
     if (!isRecording) return; await new Promise(r => setTimeout(r, 350)); isRecording = false;
     const b1 = el('pageAvatarPTTBtn');
     const b2 = el('pageAvatarPipPTTBtn');
-    if (b1) { b1.classList.remove('recording'); b1.textContent = '🎙️ Hold to Talk'; }
+    if (b1) { b1.classList.remove('recording'); b1.textContent = 'Hold to Talk'; }
     if (b2) b2.classList.remove('recording');
 
     try {
@@ -371,7 +371,7 @@
       setSnippet('No audio captured.', '', 'neutral');
       return;
     }
-    let maxAmp = 0; for (const c of recChunks) { for (let i = 0; i < c.length; i += 4) { const a = Math.abs(c[i]); if (a > maxAmp) maxAmp = a; } } if (maxAmp < 0.008) { recChunks = []; setSnippet('Mic silent (peak ' + maxAmp.toFixed(4) + ') - pick your active mic in the dropdown.', '', 'alert'); return; } const wavBlob = encodeWav16k(recChunks, recSampleRate);
+    let maxAmp = 0; for (const c of recChunks) { for (let i = 0; i < c.length; i += 4) { const a = Math.abs(c[i]); if (a > maxAmp) maxAmp = a; } } if (maxAmp < 0.008) { recChunks = []; setSnippet('Mic silent - check Chrome URL bar mic icon.', '', 'alert'); return; }
     recChunks = [];
     setSnippet('Transcribing voice...', '', 'thinking');
 
@@ -625,7 +625,7 @@
     if (pipC && pipC.offsetParent !== null) {
       drawGhostTurtle(pipC.getContext('2d'), pipC.width, pipC.height, now, true);
     }
-    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) { navigator.mediaDevices.enumerateDevices().then(devs => { const sel = el('pageAvatarMicSelect'); if (!sel) return; const saved = localStorage.getItem('page_avatar_mic_id') || ''; const mics = devs.filter(d => d.kind === 'audioinput'); sel.innerHTML = '<option value="">Default Mic</option>' + mics.map((m, idx) => '<option value="' + m.deviceId + '">' + (m.label || ('Mic ' + (idx+1))) + '</option>').join(''); if (saved) sel.value = saved; }).catch(()=>{}); } requestAnimationFrame(renderLoop);
+    requestAnimationFrame(renderLoop);
   }
 
   async function loadMemory() {
@@ -771,7 +771,7 @@
         setSnippet('Offline audio awaiting audio_bin/ binaries (0.00 GB VRAM).', '', 'neutral');
       }
     }).catch(() => {});
-    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) { navigator.mediaDevices.enumerateDevices().then(devs => { const sel = el('pageAvatarMicSelect'); if (!sel) return; const saved = localStorage.getItem('page_avatar_mic_id') || ''; const mics = devs.filter(d => d.kind === 'audioinput'); sel.innerHTML = '<option value="">Default Mic</option>' + mics.map((m, idx) => '<option value="' + m.deviceId + '">' + (m.label || ('Mic ' + (idx+1))) + '</option>').join(''); if (saved) sel.value = saved; }).catch(()=>{}); } requestAnimationFrame(renderLoop);
+    requestAnimationFrame(renderLoop);
   }
 
   if (document.readyState === 'loading') {
