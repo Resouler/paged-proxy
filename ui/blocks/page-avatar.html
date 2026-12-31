@@ -28,7 +28,7 @@
         <div class="pa-controls">
           <button type="button" id="pageAvatarPTTBtn" class="pa-ptt-btn" title="Hold to Talk (mic -> Whisper -> Ask Page -> Piper)">🎙️ Hold to Talk</button>
           <button type="button" id="pageAvatarVoiceBtn" onclick="pageAvatarCycleVoiceMode()" title="Cycle Voice Output Mode">Offline CPU</button>
-          <button type="button" id="pageAvatarMemBtn" onclick="pageAvatarToggleMemory()" title="Open Workshop Memory Drawer">🧠 Memory</button>
+          <select id="pageAvatarMicSelect" title="Select Microphone" onchange="try{localStorage.setItem('page_avatar_mic_id',this.value);}catch(_){}" style="max-width:110px;font-size:11px;padding:3px 5px;"><option value="">Default Mic</option></select><button type="button" id="pageAvatarMemBtn" onclick="pageAvatarToggleMemory()" title="Open Workshop Memory Drawer">🧠 Memory</button>
         </div>
       </div>
     </div>
@@ -330,7 +330,7 @@
       return;
     }
     try {
-      if(ev&&ev.target&&ev.target.setPointerCapture&&ev.pointerId!=null){try{ev.target.setPointerCapture(ev.pointerId);}catch(_){}} recStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if(ev&&ev.target&&ev.target.setPointerCapture&&ev.pointerId!=null){try{ev.target.setPointerCapture(ev.pointerId);}catch(_){}} recStream = await navigator.mediaDevices.getUserMedia({ audio: (el('pageAvatarMicSelect')&&el('pageAvatarMicSelect').value ? { deviceId: { exact: el('pageAvatarMicSelect').value }, echoCancellation: true, noiseSuppression: true, autoGainControl: true } : { echoCancellation: true, noiseSuppression: true, autoGainControl: true }) });
       const Ctx = window.AudioContext || window.webkitAudioContext;
       recCtx = new Ctx();
       recSampleRate = recCtx.sampleRate || 16000;
@@ -371,7 +371,7 @@
       setSnippet('No audio captured.', '', 'neutral');
       return;
     }
-    const wavBlob = encodeWav16k(recChunks, recSampleRate);
+    let maxAmp = 0; for (const c of recChunks) { for (let i = 0; i < c.length; i += 4) { const a = Math.abs(c[i]); if (a > maxAmp) maxAmp = a; } } if (maxAmp < 0.008) { recChunks = []; setSnippet('Mic silent (peak ' + maxAmp.toFixed(4) + ') - pick your active mic in the dropdown.', '', 'alert'); return; } const wavBlob = encodeWav16k(recChunks, recSampleRate);
     recChunks = [];
     setSnippet('Transcribing voice...', '', 'thinking');
 
@@ -397,7 +397,7 @@
 
       const repo = (el('coderRepoSelect') && el('coderRepoSelect').value) || '';
       const model = (el('coderModelInput') && el('coderModelInput').value) || 'bonsai';
-      const ir = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, stream: false, max_tokens: 220, messages: [{ role: 'system', content: 'You are Page, a witty, friendly ghost-turtle AI workshop companion living inside paged_proxy on an 8GB GPU. Always begin your reply with [happy], [thinking], or [alert]. Keep spoken replies concise (1-3 short sentences), natural, and conversational without markdown code blocks.' }, ...pttHistory] }) }); if (!ir.ok) { setSnippet('Chat error: ' + (await ir.text()).slice(0, 140), '', 'alert'); return; } const id = await ir.json(); const reply = (id.choices && id.choices[0] && id.choices[0].message && id.choices[0].message.content) || '(empty response)';
+      const ir = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, stream: false, reasoning_effort: 'low', messages: [{ role: 'system', content: 'You are Page, a witty, friendly ghost-turtle AI workshop companion living inside paged_proxy on an 8GB GPU. Always begin your reply with [happy], [thinking], or [alert]. Keep spoken replies concise (1-3 short sentences), natural, and conversational without markdown code blocks.' }, ...pttHistory] }) }); if (!ir.ok) { setSnippet('Chat error: ' + (await ir.text()).slice(0, 140), '', 'alert'); return; } const id = await ir.json(); const reply = (id.choices && id.choices[0] && id.choices[0].message && id.choices[0].message.content) || '(empty response)';
       pttHistory.push({ role: 'assistant', content: reply });
       const parsed = parseMoodTags(reply);
       setSnippet(parsed.cleaned.slice(0, 220), '', parsed.mood || 'happy');
@@ -625,7 +625,7 @@
     if (pipC && pipC.offsetParent !== null) {
       drawGhostTurtle(pipC.getContext('2d'), pipC.width, pipC.height, now, true);
     }
-    requestAnimationFrame(renderLoop);
+    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) { navigator.mediaDevices.enumerateDevices().then(devs => { const sel = el('pageAvatarMicSelect'); if (!sel) return; const saved = localStorage.getItem('page_avatar_mic_id') || ''; const mics = devs.filter(d => d.kind === 'audioinput'); sel.innerHTML = '<option value="">Default Mic</option>' + mics.map((m, idx) => '<option value="' + m.deviceId + '">' + (m.label || ('Mic ' + (idx+1))) + '</option>').join(''); if (saved) sel.value = saved; }).catch(()=>{}); } requestAnimationFrame(renderLoop);
   }
 
   async function loadMemory() {
@@ -771,7 +771,7 @@
         setSnippet('Offline audio awaiting audio_bin/ binaries (0.00 GB VRAM).', '', 'neutral');
       }
     }).catch(() => {});
-    requestAnimationFrame(renderLoop);
+    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) { navigator.mediaDevices.enumerateDevices().then(devs => { const sel = el('pageAvatarMicSelect'); if (!sel) return; const saved = localStorage.getItem('page_avatar_mic_id') || ''; const mics = devs.filter(d => d.kind === 'audioinput'); sel.innerHTML = '<option value="">Default Mic</option>' + mics.map((m, idx) => '<option value="' + m.deviceId + '">' + (m.label || ('Mic ' + (idx+1))) + '</option>').join(''); if (saved) sel.value = saved; }).catch(()=>{}); } requestAnimationFrame(renderLoop);
   }
 
   if (document.readyState === 'loading') {
