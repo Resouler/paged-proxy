@@ -1730,6 +1730,58 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 
 	beURL, fallbackURL, apiKey, _, prof := s.resolveRoute(cfg, parsed.Model)
 
+	if isVoiceChatRequest(r, generic, parsed) {
+		lastUserText := ""
+		for i := len(parsed.Messages) - 1; i >= 0; i-- {
+			if strings.EqualFold(parsed.Messages[i].Role, "user") {
+				lastUserText = strings.TrimSpace(extractText(parsed.Messages[i].Content))
+				break
+			}
+		}
+		if ans, matched := s.handleTier0VoiceFastPath(lastUserText); matched {
+			w.Header().Set("X-Voice-Tier", "tier0-fastpath")
+			w.Header().Set("X-GPU-Tokens", "0")
+			if parsed.Stream {
+				s.writeShortCircuitResponse(w, parsed, ans)
+			} else {
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"id": "paged-proxy-tier0", "object": "chat.completion", "model": parsed.Model,
+					"choices": []map[string]interface{}{{"index": 0, "finish_reason": "stop", "message": map[string]interface{}{"role": "assistant", "content": ans}}},
+					"usage": map[string]int{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+				})
+			}
+			return
+		}
+		if isCoderRunActive() {
+			if reply, ok := enqueueAndWaitVoiceSteer(r.Context(), lastUserText); ok {
+				w.Header().Set("X-Voice-Tier", "tier1-preemptive")
+				s.writeShortCircuitResponse(w, parsed, reply)
+				return
+			}
+		}
+		ring0 := s.buildRing0RootPrefix(activeCoderRepo(), lastUserText)
+		if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 0 {
+			if m0, ok := msgs[0].(map[string]interface{}); ok && strings.EqualFold(fmt.Sprint(m0["role"]), "system") {
+				origSys := extractText(m0["content"])
+				if !strings.HasPrefix(origSys, ring0) {
+					combined := ring0 + "\n\n" + origSys
+					m0["content"] = combined
+					parsed.Messages[0].Content = combined
+				}
+			} else {
+				msgs = append([]interface{}{map[string]interface{}{"role": "system", "content": ring0}}, msgs...)
+				generic["messages"] = msgs
+				parsed.Messages = append([]ChatMessage{{Role: "system", Content: ring0}}, parsed.Messages...)
+			}
+		}
+		kwargs, _ := generic["chat_template_kwargs"].(map[string]interface{})
+		if kwargs == nil { kwargs = make(map[string]interface{}) }
+		kwargs["thinking_budget"] = 0
+		generic["chat_template_kwargs"] = kwargs
+		if b, mErr := json.Marshal(generic); mErr == nil { bodyBytes = b }
+		w.Header().Set("X-Voice-Tier", "tier2-direct")
+	}
+
 	if cfg.V3Part2.PassthroughMode || prof.FastPath {
 		if bytes.Contains(bodyBytes, []byte("image_url")) {
 			sanitizeOutboundGeneric(generic)

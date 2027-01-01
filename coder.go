@@ -53,12 +53,24 @@ type coderLastRun struct {
 	Events    []map[string]interface{} `json:"events"`
 }
 
+type voiceSteerRequest struct {
+	Query   string
+	IsSteer bool
+	ReplyCh chan string
+}
+
 type coderSessionState struct {
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	active  bool
-	runID   uint64
-	lastRun coderLastRun
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	active      bool
+	runID       uint64
+	lastRun     coderLastRun
+	ring0Repo   string
+	ring0MemSig string
+	ring0Prefix string
+	steerQueue  []voiceSteerRequest
+	lastReceipt string
+	lastMood    string
 }
 
 var activeCoder = &coderSessionState{}
@@ -344,6 +356,13 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 		if activeCoder.runID == myRunID {
 			activeCoder.active = false
 			activeCoder.cancel = nil
+			for _, sr := range activeCoder.steerQueue {
+				select {
+				case sr.ReplyCh <- "[happy] The coder run just finished; I'm idle now.":
+				default:
+				}
+			}
+			activeCoder.steerQueue = nil
 		}
 		activeCoder.mu.Unlock()
 		s.unregisterActiveCancel(genID)
@@ -389,7 +408,7 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 6. who_calls_this(symbol) — search workspace source files for call sites (file:line, max 25).
 7. snap_ui(tab, url) — capture a headless Edge/Chrome screenshot (default http://127.0.0.1:8080) to inspect UI edits.`
 	if cfg.AgentMode.CoderEnableRunCmd {
-		workerToolList = `You have ONLY 8 tools:
+		workerToolList = `You have ONLY 9 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
 2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
 3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
@@ -539,6 +558,31 @@ Behavioral Rules:
 			},
 		})
 	}
+	tools = append(tools, map[string]interface{}{
+		"type": "function",
+		"function": map[string]interface{}{
+			"name":        "batch_ops",
+			"description": "Execute up to 7 sequential tool operations (map_symbols, scan_file, read_lines, who_calls_this, patch_file, run_cmd, snap_ui) in one turn. Short-circuits on verify_edit syntax error or non-zero run_cmd exit.",
+			"parameters": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"ops": map[string]interface{}{
+						"type":        "array",
+						"description": "Ordered list of up to 7 operations",
+						"items": map[string]interface{}{
+							"type": "object",
+							"properties": map[string]interface{}{
+								"tool": map[string]string{"type": "string", "description": "Operation name"},
+								"args": map[string]interface{}{"type": "object", "description": "Operation arguments"},
+							},
+							"required": []string{"tool", "args"},
+						},
+					},
+				},
+				"required": []string{"ops"},
+			},
+		},
+	})
 
 	s.activeMode.Store("coder")
 	s.setPhase("Planning", req.Model, beURL, 0)
@@ -614,6 +658,12 @@ Behavioral Rules:
 	var completedLedger []string
 	globalStep := 0
 
+	ring0Root := s.buildRing0RootPrefix(req.Repo, req.Prompt)
+	sacCard := newSACStateCard(req.Prompt)
+	sacBudget := maxPromptChars
+	if cfg.SACMode && sacBudget > 6400 {
+		sacBudget = 6400
+	}
 	for len(pending) > 0 {
 		if ctx.Err() != nil {
 			emit("done", map[string]interface{}{"reason": "stopped"})
@@ -695,14 +745,21 @@ Behavioral Rules:
 		lastSummary := ""
 		readOnlyStreak := 0
 		editedThisAttempt := false
+		lastForkNote := ""
+		var jobReceipts []coderToolReceipt
 
 		for step := 1; step <= perAttemptSteps; step++ {
 			if ctx.Err() != nil {
 				emit("done", map[string]interface{}{"reason": "stopped"})
 				return
 			}
+			s.processPendingVoiceSteers(ctx, httpClient, upstream, apiKey, req.Model, ring0Root, sacCard, emit)
 			globalStep++
-			messages, _ = trimCoderMessages(messages, maxPromptChars)
+			if cfg.SACMode {
+				messages = compactCoderMessagesSAC(messages, sacCard, sacBudget)
+			} else {
+				messages, _ = trimCoderMessages(messages, maxPromptChars)
+			}
 			StripOldImages(messages)
 
 			estPromptChars := 0
@@ -936,6 +993,7 @@ Behavioral Rules:
 				break
 			}
 			patchedThisTurn := false
+			poppedFailedTurn := false
 			for _, tc := range toolCalls {
 				rawArgs := tc.Args.String()
 				emit("tool_start", map[string]interface{}{
@@ -943,12 +1001,37 @@ Behavioral Rules:
 					"tool": tc.Name,
 					"args": rawArgs,
 				})
+				var preSnap preEditSnapshot
+				if tc.Name == "patch_file" || tc.Name == "replace_lines" {
+					preSnap = snapshotTargetBeforeEdit(workDir, rawArgs)
+				}
 				output, diffPreview, imageDataURL, ok := s.execCoderToolWithMedia(ctx, workDir, tc.Name, rawArgs)
-				if (tc.Name == "patch_file" || tc.Name == "replace_lines") && ok {
+				if (tc.Name == "patch_file" || tc.Name == "replace_lines") && hasVerifyEditError(output) {
+					_ = restorePreEditSnapshot(preSnap)
+					if len(toolCalls) == 1 && len(messages) > 0 && messages[len(messages)-1]["role"] == "assistant" {
+						messages = messages[:len(messages)-1]
+						poppedFailedTurn = true
+					}
+					forkOut, forkDiff, forkOK, forkNote := s.runVerifyTriggeredForkRetries(ctx, httpClient, upstream, apiKey, req.Model, workDir, ring0Root, sacCard, tc.Name, rawArgs, output, preSnap, tools)
+					output = forkOut
+					diffPreview = forkDiff
+					ok = forkOK
+					lastForkNote = forkNote
+				}
+				if (tc.Name == "patch_file" || tc.Name == "replace_lines" || (tc.Name == "batch_ops" && diffPreview != "")) && ok {
 					patchedThisTurn = true
 					editedThisAttempt = true
 					lastSummary = summarizeCoderOutput(output)
+					sacCard.RecordDiff(lastSummary)
+				} else if ok && (tc.Name == "scan_file" || tc.Name == "read_lines" || tc.Name == "map_symbols" || tc.Name == "who_calls_this" || tc.Name == "snap_ui" || tc.Name == "batch_ops") {
+					sacCard.RecordFact(tc.Name + ": " + summarizeCoderOutput(output))
 				}
+				jobReceipts = append(jobReceipts, coderToolReceipt{
+					Tool:      tc.Name,
+					OK:        ok,
+					VerifyErr: hasVerifyEditError(output),
+					Summary:   summarizeCoderOutput(output),
+				})
 				if s.memory != nil && (tc.Name == "patch_file" || tc.Name == "replace_lines") {
 					if !ok {
 						_ = s.memory.AppendLesson(workDir, fmt.Sprintf("%s on %s failed: %s", tc.Name, job.TargetFile, summarizeCoderOutput(output)))
@@ -964,11 +1047,18 @@ Behavioral Rules:
 					"summary": summarizeCoderOutput(output),
 					"diff":    diffPreview,
 				})
-				messages = append(messages, map[string]interface{}{
-					"role":         "tool",
-					"tool_call_id": tc.ID,
-					"content":      output,
-				})
+				if poppedFailedTurn {
+					messages = append(messages, map[string]interface{}{
+						"role":    "assistant",
+						"content": fmt.Sprintf("[verify_edit fork: %s] %s", lastForkNote, summarizeCoderOutput(output)),
+					})
+				} else {
+					messages = append(messages, map[string]interface{}{
+						"role":         "tool",
+						"tool_call_id": tc.ID,
+						"content":      output,
+					})
+				}
 				if imageDataURL != "" {
 					messages = append(messages, map[string]interface{}{
 						"role": "user",
@@ -979,6 +1069,7 @@ Behavioral Rules:
 					})
 				}
 			}
+			s.processPendingVoiceSteers(ctx, httpClient, upstream, apiKey, req.Model, ring0Root, sacCard, emit)
 			if patchedThisTurn {
 				readOnlyStreak = 0
 			} else {
@@ -1002,16 +1093,28 @@ Behavioral Rules:
 		if attemptAbortReason != "" && verifyErr == "" {
 			verifyErr = attemptAbortReason
 		}
+		receipt, moodTag := buildGroundingReceipt(*job, jobReceipts, verifyErr, lastForkNote)
+		sacCard.SetReceipt(receipt)
+		activeCoder.mu.Lock()
+		activeCoder.lastReceipt = receipt
+		activeCoder.lastMood = moodTag
+		activeCoder.mu.Unlock()
+		emit("text", map[string]interface{}{
+			"delta":             "\n" + receipt + "\n",
+			"step":              globalStep,
+			"mood":              moodTag,
+			"grounding_receipt": receipt,
+		})
 		if verifyErr == "" {
 			job.Status = "done"
 			job.LastError = ""
 			if lastSummary != "" {
-				job.Summary = lastSummary
+				job.Summary = moodTag + " " + lastSummary + "\n" + receipt
 			} else {
-				job.Summary = "Verified"
+				job.Summary = moodTag + " Verified\n" + receipt
 			}
 			completedLedger = append(completedLedger, fmt.Sprintf("%s (%s): %s", job.ID, job.TargetFile, job.Summary))
-			emit("job_update", map[string]interface{}{"job": cloneJobTask(*job)})
+			emit("job_update", map[string]interface{}{"job": cloneJobTask(*job), "mood": moodTag, "grounding_receipt": receipt})
 			continue
 		}
 
@@ -1036,7 +1139,11 @@ Behavioral Rules:
 			break
 		}
 	}
-	emit("done", map[string]interface{}{"reason": doneReason, "steps": globalStep})
+	activeCoder.mu.Lock()
+	finalReceipt := activeCoder.lastReceipt
+	finalMood := activeCoder.lastMood
+	activeCoder.mu.Unlock()
+	emit("done", map[string]interface{}{"reason": doneReason, "steps": globalStep, "mood": finalMood, "grounding_receipt": finalReceipt})
 }
 
 func cloneJobTask(j JobTask) JobTask {
@@ -1674,6 +1781,8 @@ return "Error: " + err.Error(), "", "", false
 }
 msg := fmt.Sprintf("Captured UI screenshot of %s (%d KB data URL, max 896px). Inspect attached image.", shotURL, len(dataURL)/1024)
 return msg, "", dataURL, true
+case "batch_ops":
+	return s.execBatchOps(ctx, workDir, rawArgs)
 case "run_cmd":
 cmdStr := getStr("command", "cmd")
 if cmdStr == "" {
@@ -2387,7 +2496,16 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	msgs := make([]map[string]any, 0, len(req.Messages)+2)
+	lastUserForRing0 := ""
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if strings.EqualFold(req.Messages[i].Role, "user") {
+			lastUserForRing0 = strings.TrimSpace(extractText(req.Messages[i].Content))
+			break
+		}
+	}
+	ring0 := s.buildRing0RootPrefix(strings.TrimSpace(req.Repo), lastUserForRing0)
+	msgs := make([]map[string]any, 0, len(req.Messages)+3)
+	msgs = append(msgs, map[string]any{"role": "system", "content": ring0})
 	msgs = append(msgs, map[string]any{"role": "system", "content": sysPrompt})
 	for _, m := range req.Messages {
 		text := strings.TrimSpace(extractText(m.Content))
@@ -2550,4 +2668,781 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		"config_patch":  configPatch,
 		"target_node":   targetNode,
 	})
+}
+
+
+var allowedBatchOps = map[string]bool{
+	"map_symbols":    true,
+	"scan_file":      true,
+	"read_lines":     true,
+	"who_calls_this": true,
+	"patch_file":     true,
+	"run_cmd":        true,
+	"snap_ui":        true,
+}
+
+func (s *ProxyServer) execBatchOps(ctx context.Context, workDir, rawArgs string) (string, string, string, bool) {
+	var payload struct {
+		Ops []struct {
+			Tool      string          `json:"tool"`
+			Op        string          `json:"op"`
+			Name      string          `json:"name"`
+			Args      json.RawMessage `json:"args"`
+			Arguments json.RawMessage `json:"arguments"`
+			Params    json.RawMessage `json:"params"`
+		} `json:"ops"`
+	}
+	if err := json.Unmarshal([]byte(RepairJSONString(strings.TrimSpace(rawArgs))), &payload); err != nil {
+		return fmt.Sprintf("Error: invalid batch_ops JSON (%v)", err), "", "", false
+	}
+	if len(payload.Ops) == 0 {
+		return "Error: batch_ops requires a non-empty ops array.", "", "", false
+	}
+	if len(payload.Ops) > 7 {
+		return fmt.Sprintf("Error: batch_ops allows at most 7 operations per turn (got %d).", len(payload.Ops)), "", "", false
+	}
+	var lines []string
+	var diffBuf strings.Builder
+	lastImage := ""
+	executed := 0
+	allOK := true
+	shortReason := ""
+	for i, item := range payload.Ops {
+		opName := strings.ToLower(strings.TrimSpace(item.Tool))
+		if opName == "" {
+			opName = strings.ToLower(strings.TrimSpace(item.Op))
+		}
+		if opName == "" {
+			opName = strings.ToLower(strings.TrimSpace(item.Name))
+		}
+		if !allowedBatchOps[opName] {
+			shortReason = fmt.Sprintf("disallowed op %q", opName)
+			allOK = false
+			lines = append(lines, fmt.Sprintf("%d. %s FAIL: disallowed operation", i+1, opName))
+			break
+		}
+		argRaw := item.Args
+		if len(argRaw) == 0 {
+			argRaw = item.Arguments
+		}
+		if len(argRaw) == 0 {
+			argRaw = item.Params
+		}
+		argStr := strings.TrimSpace(string(argRaw))
+		if argStr == "" || argStr == "null" {
+			argStr = "{}"
+		}
+		out, diff, img, ok := s.execCoderToolWithMedia(ctx, workDir, opName, argStr)
+		executed++
+		if diff != "" && diffBuf.Len() < 1600 {
+			if diffBuf.Len() > 0 {
+				diffBuf.WriteByte('\n')
+			}
+			diffBuf.WriteString(diff)
+		}
+		if img != "" {
+			lastImage = img
+		}
+		sum := summarizeCoderOutput(out)
+		if len(sum) > 220 {
+			sum = sum[:217] + "..."
+		}
+		if hasVerifyEditError(out) {
+			allOK = false
+			shortReason = "verify_edit syntax error"
+			lines = append(lines, fmt.Sprintf("%d. %s FAIL (verify_edit): %s", i+1, opName, sum))
+			break
+		}
+		if opName == "run_cmd" && !ok {
+			allOK = false
+			shortReason = "non-zero run_cmd exit"
+			lines = append(lines, fmt.Sprintf("%d. %s FAIL (exit): %s", i+1, opName, sum))
+			break
+		}
+		if !ok {
+			allOK = false
+			lines = append(lines, fmt.Sprintf("%d. %s FAIL: %s", i+1, opName, sum))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s OK: %s", i+1, opName, sum))
+	}
+	header := fmt.Sprintf("[batch_ops %d/%d", executed, len(payload.Ops))
+	if shortReason != "" {
+		header += " | SHORT-CIRCUIT: " + shortReason
+	}
+	header += "]"
+	receipt := header + "\n" + strings.Join(lines, "\n")
+	if executed < len(payload.Ops) {
+		receipt += fmt.Sprintf("\nSkipped %d remaining op(s).", len(payload.Ops)-executed)
+	}
+	if len(receipt) > 2400 {
+		receipt = receipt[:2397] + "..."
+	}
+	diffOut := diffBuf.String()
+	if len(diffOut) > 1600 {
+		diffOut = diffOut[:1600] + "\n..."
+	}
+	return receipt, diffOut, lastImage, allOK
+}
+
+type SACStateCard struct {
+	mu                   sync.Mutex
+	Goal                 string
+	VerifiedFacts        []string
+	AppliedDiffs         []string
+	LastGroundingReceipt string
+	NextAction           string
+	VoiceSteering        []string
+}
+
+func newSACStateCard(goal string) *SACStateCard {
+	return &SACStateCard{
+		Goal: truncateRunes(strings.Join(strings.Fields(strings.TrimSpace(goal)), " "), 220),
+	}
+}
+
+func appendBoundedUnique(dst []string, item string, maxItemLen, maxItems int) []string {
+	item = strings.Join(strings.Fields(strings.TrimSpace(item)), " ")
+	if item == "" {
+		return dst
+	}
+	if len(item) > maxItemLen {
+		item = item[:maxItemLen-3] + "..."
+	}
+	for _, ex := range dst {
+		if strings.EqualFold(ex, item) {
+			return dst
+		}
+	}
+	dst = append(dst, item)
+	if len(dst) > maxItems {
+		dst = dst[len(dst)-maxItems:]
+	}
+	return dst
+}
+
+func (c *SACStateCard) RecordFact(fact string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.VerifiedFacts = appendBoundedUnique(c.VerifiedFacts, fact, 140, 8)
+	c.mu.Unlock()
+}
+
+func (c *SACStateCard) RecordDiff(diffSummary string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.AppliedDiffs = appendBoundedUnique(c.AppliedDiffs, diffSummary, 160, 6)
+	c.mu.Unlock()
+}
+
+func (c *SACStateCard) RecordSteering(msg string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.VoiceSteering = appendBoundedUnique(c.VoiceSteering, msg, 180, 4)
+	c.mu.Unlock()
+}
+
+func (c *SACStateCard) SetReceipt(receipt string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.LastGroundingReceipt = truncateRunes(strings.TrimSpace(receipt), 420)
+	c.mu.Unlock()
+}
+
+func (c *SACStateCard) SetNextAction(next string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.NextAction = truncateRunes(strings.TrimSpace(next), 180)
+	c.mu.Unlock()
+}
+
+func (c *SACStateCard) Render() string {
+	if c == nil {
+		return "[SAC STATE CARD]\nGoal: (none)"
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var sb strings.Builder
+	sb.WriteString("[SAC STATE CARD]\n")
+	fmt.Fprintf(&sb, "Goal: %s\n", c.Goal)
+	if len(c.VerifiedFacts) > 0 {
+		sb.WriteString("Verified Facts:\n")
+		for _, f := range c.VerifiedFacts {
+			sb.WriteString("- " + f + "\n")
+		}
+	} else {
+		sb.WriteString("Verified Facts: (none yet)\n")
+	}
+	if len(c.AppliedDiffs) > 0 {
+		sb.WriteString("Applied Diffs:\n")
+		for _, d := range c.AppliedDiffs {
+			sb.WriteString("- " + d + "\n")
+		}
+	} else {
+		sb.WriteString("Applied Diffs: (none yet)\n")
+	}
+	if c.LastGroundingReceipt != "" {
+		sb.WriteString("Last Grounding Receipt: " + c.LastGroundingReceipt + "\n")
+	} else {
+		sb.WriteString("Last Grounding Receipt: (none yet)\n")
+	}
+	if c.NextAction != "" {
+		sb.WriteString("Next Action: " + c.NextAction + "\n")
+	} else {
+		sb.WriteString("Next Action: Inspect target and apply minimal verified edit.\n")
+	}
+	if len(c.VoiceSteering) > 0 {
+		sb.WriteString("[Live User Voice Steering]:\n")
+		for _, v := range c.VoiceSteering {
+			sb.WriteString("- " + v + "\n")
+		}
+	}
+	out := strings.TrimSpace(sb.String())
+	if len(out) > 2200 {
+		out = out[:2197] + "..."
+	}
+	return out
+}
+
+func collapseSACCompletedTool(body string) (string, bool) {
+	if strings.HasPrefix(body, "[SAC collapsed]") {
+		return body, false
+	}
+	looksLikeDump := strings.Contains(body, "[File stats:") ||
+		(strings.Contains(body, "Found ") && strings.Contains(body, "match(es)")) ||
+		strings.HasPrefix(body, "L1:") ||
+		strings.HasPrefix(body, "Symbols in ") ||
+		strings.HasPrefix(body, "Call sites for ") ||
+		len(body) > 240
+	if !looksLikeDump {
+		return body, false
+	}
+	return "[SAC collapsed] " + summarizeCoderOutput(body), true
+}
+
+func compactCoderMessagesSAC(msgs []map[string]interface{}, card *SACStateCard, maxChars int) []map[string]interface{} {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	if maxChars <= 0 {
+		maxChars = 6400
+	}
+	rendered := card.Render()
+	if len(msgs) > 1 && strings.HasPrefix(extractText(msgs[1]["content"]), "[SAC STATE CARD]") {
+		msgs[1]["role"] = "system"
+		msgs[1]["content"] = rendered
+	} else {
+		head := []map[string]interface{}{msgs[0], {"role": "system", "content": rendered}}
+		msgs = append(head, msgs[1:]...)
+	}
+	headerEnd := 2
+	if headerEnd < len(msgs) && msgs[headerEnd]["role"] == "system" {
+		headerEnd++
+	}
+	if headerEnd < len(msgs) && msgs[headerEnd]["role"] == "user" {
+		headerEnd++
+	}
+	for i := headerEnd; i < len(msgs)-1; i++ {
+		if msgs[i]["role"] != "tool" {
+			continue
+		}
+		if body, ok := msgs[i]["content"].(string); ok {
+			if collapsed, changed := collapseSACCompletedTool(body); changed {
+				msgs[i]["content"] = collapsed
+			}
+		}
+	}
+	total := func() int {
+		n := 0
+		for _, m := range msgs {
+			n += coderMsgChars(m)
+		}
+		return n
+	}
+	for len(msgs) > headerEnd+2 && total() > maxChars {
+		dropEnd := headerEnd + 1
+		if msgs[headerEnd]["role"] == "assistant" {
+			for dropEnd < len(msgs)-1 && msgs[dropEnd]["role"] == "tool" {
+				dropEnd++
+			}
+		}
+		if dropEnd >= len(msgs) {
+			break
+		}
+		msgs = append(msgs[:headerEnd], msgs[dropEnd:]...)
+	}
+	return msgs
+}
+
+const pageRing0Identity = "You are Page, a surgical coding agent and ghost-turtle AI workshop companion operating inside paged_proxy on an 8GB VRAM GPU."
+
+func (s *ProxyServer) buildRing0RootPrefix(repo, query string) string {
+	repo = strings.TrimSpace(repo)
+	memSig := "none"
+	if s.memory != nil {
+		all := s.memory.List("", "memory", repo)
+		var sigBuf strings.Builder
+		for i, m := range all {
+			if i >= 6 {
+				break
+			}
+			sigBuf.WriteString(m.ID)
+			sigBuf.WriteByte(':')
+			sigBuf.WriteString(strconv.FormatInt(m.UpdatedAt.UnixNano(), 10))
+			sigBuf.WriteByte('|')
+		}
+		memSig = fmt.Sprintf("%d:%s", len(all), sigBuf.String())
+	}
+	activeCoder.mu.Lock()
+	if activeCoder.ring0Prefix != "" && activeCoder.ring0Repo == repo && activeCoder.ring0MemSig == memSig {
+		cached := activeCoder.ring0Prefix
+		activeCoder.mu.Unlock()
+		return cached
+	}
+	activeCoder.mu.Unlock()
+
+	var sb strings.Builder
+	sb.WriteString(pageRing0Identity)
+	if s.memory != nil {
+		q := strings.TrimSpace(query)
+		if q == "" {
+			q = repo + " workshop architecture conventions"
+		}
+		mems := s.memory.SearchMemories(q, repo, 3)
+		if len(mems) == 0 {
+			all := s.memory.List("", "memory", repo)
+			if len(all) > 3 {
+				all = all[:3]
+			}
+			mems = all
+		}
+		if len(mems) > 0 {
+			sb.WriteString("\n\nShared workshop memory (Ring-0):\n")
+			for _, m := range mems {
+				if m.Title != "" {
+					fmt.Fprintf(&sb, "- %s: %s\n", m.Title, m.Content)
+				} else {
+					fmt.Fprintf(&sb, "- %s\n", m.Content)
+				}
+			}
+		}
+	}
+	prefix := strings.TrimSpace(sb.String())
+	activeCoder.mu.Lock()
+	activeCoder.ring0Repo = repo
+	activeCoder.ring0MemSig = memSig
+	activeCoder.ring0Prefix = prefix
+	activeCoder.mu.Unlock()
+	return prefix
+}
+
+func isVoiceChatRequest(r *http.Request, generic map[string]interface{}, parsed ChatRequest) bool {
+	hdr := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Voice-Mode")))
+	if hdr == "1" || hdr == "true" || hdr == "yes" || hdr == "voice" {
+		return true
+	}
+	if vm, ok := generic["voice_mode"].(bool); ok && vm {
+		return true
+	}
+	if vmStr, ok := generic["voice_mode"].(string); ok {
+		low := strings.ToLower(strings.TrimSpace(vmStr))
+		if low == "1" || low == "true" || low == "voice" {
+			return true
+		}
+	}
+	if len(parsed.Messages) > 0 && strings.EqualFold(parsed.Messages[0].Role, "system") {
+		sys := strings.ToLower(extractText(parsed.Messages[0].Content))
+		if strings.Contains(sys, "ghost-turtle ai workshop companion") && strings.Contains(sys, "paged_proxy") {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeVoiceSteering(query string) bool {
+	lq := strings.ToLower(strings.TrimSpace(query))
+	if lq == "" {
+		return false
+	}
+	for _, kw := range []string{"instead", "actually", "stop", "wait", "focus on", "skip ", "also ", "don't", "do not", "change ", "switch ", "use ", "add ", "fix ", "remove ", "keep ", "prefer ", "priority", "first "} {
+		if strings.Contains(lq, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCoderRunActive() bool {
+	activeCoder.mu.Lock()
+	defer activeCoder.mu.Unlock()
+	return activeCoder.active
+}
+
+func activeCoderRepo() string {
+	activeCoder.mu.Lock()
+	defer activeCoder.mu.Unlock()
+	return strings.TrimSpace(activeCoder.lastRun.Repo)
+}
+
+func (s *ProxyServer) handleTier0VoiceFastPath(query string) (string, bool) {
+	lq := strings.ToLower(strings.TrimSpace(query))
+	if lq == "" {
+		return "", false
+	}
+	isStatus := strings.Contains(lq, "status") || strings.Contains(lq, "what are you doing") || strings.Contains(lq, "progress") || strings.Contains(lq, "current job") || strings.Contains(lq, "working on") || strings.Contains(lq, "how is it going")
+	isTest := strings.Contains(lq, "test") || strings.Contains(lq, "self-test") || strings.Contains(lq, "selftest") || strings.Contains(lq, "did it pass") || strings.Contains(lq, "pass or fail") || strings.Contains(lq, "verify")
+	isUndo := strings.Contains(lq, "undo") || strings.Contains(lq, "rollback") || strings.Contains(lq, "revert") || strings.Contains(lq, "snapshot") || strings.Contains(lq, "last edit")
+
+	if !isStatus && !isTest && !isUndo {
+		return "", false
+	}
+	if isUndo {
+		if s.pm == nil {
+			return "[happy] There are no undo snapshots available right now.", true
+		}
+		snaps := s.pm.ListUndoSnapshots()
+		if len(snaps) == 0 {
+			return "[happy] There are no undo snapshots recorded yet.", true
+		}
+		var meta struct {
+			FilePath  string `json:"file_path"`
+			CreatedAt string `json:"created_at"`
+		}
+		if raw, err := json.Marshal(snaps[0]); err == nil {
+			_ = json.Unmarshal(raw, &meta)
+		}
+		if meta.FilePath == "" {
+			meta.FilePath = "latest file"
+		}
+		return fmt.Sprintf("[happy] Latest undo snapshot is %s (%d snapshot(s) available).", meta.FilePath, len(snaps)), true
+	}
+
+	activeCoder.mu.Lock()
+	isActive := activeCoder.active
+	repo := activeCoder.lastRun.Repo
+	runStatus := activeCoder.lastRun.Status
+	jobs := append([]JobTask(nil), activeCoder.lastRun.Jobs...)
+	activeCoder.mu.Unlock()
+
+	doneCount := 0
+	failCount := 0
+	curJob := ""
+	var failedNames []string
+	for _, j := range jobs {
+		switch strings.ToLower(j.Status) {
+		case "done":
+			doneCount++
+		case "failed":
+			failCount++
+			failedNames = append(failedNames, j.ID)
+		case "running", "retrying":
+			if curJob == "" {
+				curJob = j.Title
+			}
+		}
+	}
+	if repo == "" {
+		repo = "your workspace"
+	}
+	if isTest {
+		if len(jobs) == 0 {
+			return "[thinking] No test or verification receipt is recorded yet.", true
+		}
+		if failCount > 0 {
+			return fmt.Sprintf("[alert] Latest run on %s had %d failed job(s): %s.", repo, failCount, strings.Join(failedNames, ", ")), true
+		}
+		return fmt.Sprintf("[happy] Latest run on %s passed %d of %d verified job(s).", repo, doneCount, len(jobs)), true
+	}
+	if isActive {
+		if curJob != "" {
+			return fmt.Sprintf("[thinking] Actively running on %s (%d of %d jobs done), currently on %s.", repo, doneCount, len(jobs), curJob), true
+		}
+		return fmt.Sprintf("[thinking] Actively running on %s (%s) with %d of %d jobs done.", repo, runStatus, doneCount, len(jobs)), true
+	}
+	if runStatus != "" {
+		return fmt.Sprintf("[happy] Idle right now; last run on %s ended %s with %d of %d jobs done.", repo, runStatus, doneCount, len(jobs)), true
+	}
+	return "[happy] I am idle and ready on 8GB VRAM with no active coding run.", true
+}
+
+func enqueueAndWaitVoiceSteer(ctx context.Context, query string) (string, bool) {
+	req := voiceSteerRequest{
+		Query:   strings.TrimSpace(query),
+		IsSteer: looksLikeVoiceSteering(query),
+		ReplyCh: make(chan string, 1),
+	}
+	activeCoder.mu.Lock()
+	if !activeCoder.active {
+		activeCoder.mu.Unlock()
+		return "", false
+	}
+	activeCoder.steerQueue = append(activeCoder.steerQueue, req)
+	activeCoder.mu.Unlock()
+	select {
+	case reply := <-req.ReplyCh:
+		return reply, true
+	case <-ctx.Done():
+		return "", false
+	case <-time.After(90 * time.Second):
+		return "[thinking] Still finishing the current tool step; I queued your note.", true
+	}
+}
+
+func (s *ProxyServer) processPendingVoiceSteers(ctx context.Context, client *http.Client, upstream, apiKey, model, ring0Root string, sacCard *SACStateCard, emit func(string, map[string]interface{})) {
+	activeCoder.mu.Lock()
+	if len(activeCoder.steerQueue) == 0 {
+		activeCoder.mu.Unlock()
+		return
+	}
+	batch := append([]voiceSteerRequest(nil), activeCoder.steerQueue...)
+	activeCoder.steerQueue = nil
+	activeCoder.mu.Unlock()
+
+	for _, sr := range batch {
+		if sr.IsSteer {
+			sacCard.RecordSteering(sr.Query)
+		}
+		emit("voice_steer", map[string]interface{}{
+			"query":    sr.Query,
+			"is_steer": sr.IsSteer,
+		})
+		body, _ := json.Marshal(map[string]interface{}{
+			"model": model,
+			"messages": []map[string]string{
+				{"role": "system", "content": ring0Root},
+				{"role": "system", "content": sacCard.Render()},
+				{"role": "user", "content": "Live user voice check-in (reply in 1-2 short sentences, start with [happy], [thinking], or [alert], no code blocks): " + sr.Query},
+			},
+			"max_tokens":           180,
+			"temperature":          0.2,
+			"stream":               false,
+			"chat_template_kwargs": map[string]interface{}{"thinking_budget": 0},
+		})
+		reply := "[thinking] Got itÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Âcontinuing the current coding step."
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream, bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			if apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
+			if resp, doErr := client.Do(req); doErr == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+				resp.Body.Close()
+				var parsed struct {
+					Choices []struct {
+						Message struct {
+							Content string `json:"content"`
+						} `json:"message"`
+					} `json:"choices"`
+				}
+				if json.Unmarshal(raw, &parsed) == nil && len(parsed.Choices) > 0 {
+					cleaned := stripThinkBlocks(parsed.Choices[0].Message.Content)
+					if cleaned != "" {
+						reply = cleaned
+					}
+				}
+			}
+		}
+		if sr.IsSteer && !strings.Contains(strings.ToLower(reply), "steering") {
+			reply += " (Added to live steering.)"
+		}
+		select {
+		case sr.ReplyCh <- reply:
+		default:
+		}
+	}
+}
+
+type preEditSnapshot struct {
+	fullPath string
+	data     []byte
+	mode     os.FileMode
+	valid    bool
+}
+
+func snapshotTargetBeforeEdit(workDir, rawArgs string) preEditSnapshot {
+	var parsed map[string]interface{}
+	if json.Unmarshal([]byte(RepairJSONString(strings.TrimSpace(rawArgs))), &parsed) != nil {
+		return preEditSnapshot{}
+	}
+	rel := ""
+	for _, k := range []string{"path", "file_path", "filePath"} {
+		if v, ok := parsed[k].(string); ok && strings.TrimSpace(v) != "" {
+			rel = strings.TrimSpace(v)
+			break
+		}
+	}
+	if rel == "" {
+		return preEditSnapshot{}
+	}
+	full := rel
+	if !filepath.IsAbs(full) {
+		full = filepath.Join(workDir, rel)
+	}
+	cleanWD := filepath.Clean(workDir)
+	full = filepath.Clean(full)
+	lowWD := strings.ToLower(cleanWD)
+	lowFull := strings.ToLower(full)
+	if lowFull != lowWD && !strings.HasPrefix(lowFull, lowWD+string(filepath.Separator)) {
+		return preEditSnapshot{}
+	}
+	info, err := os.Stat(full)
+	if err != nil || info.IsDir() {
+		return preEditSnapshot{}
+	}
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return preEditSnapshot{}
+	}
+	return preEditSnapshot{fullPath: full, data: data, mode: info.Mode().Perm(), valid: true}
+}
+
+func restorePreEditSnapshot(snap preEditSnapshot) error {
+	if !snap.valid {
+		return nil
+	}
+	return os.WriteFile(snap.fullPath, snap.data, snap.mode)
+}
+
+func hasVerifyEditError(out string) bool {
+	return strings.Contains(out, "[verify_edit ERROR]") || strings.Contains(out, "[verify_edit JSON ERROR]")
+}
+
+func (s *ProxyServer) runVerifyTriggeredForkRetries(ctx context.Context, client *http.Client, upstream, apiKey, model, workDir, ring0Root string, sacCard *SACStateCard, toolName, origArgs, verifyOut string, preSnap preEditSnapshot, tools []map[string]interface{}) (string, string, bool, string) {
+	forkTools := make([]map[string]interface{}, 0, 2)
+	for _, t := range tools {
+		if fn, ok := t["function"].(map[string]interface{}); ok {
+			if n, _ := fn["name"].(string); n == "patch_file" || n == "replace_lines" {
+				forkTools = append(forkTools, t)
+			}
+		}
+	}
+	lastOut := verifyOut
+	for _, temp := range []float64{0.35, 0.65} {
+		if ctx.Err() != nil {
+			break
+		}
+		_ = restorePreEditSnapshot(preSnap)
+		prompt := fmt.Sprintf("Previous %s failed verify_edit and the file was restored cleanly.\nError: %s\nOriginal args (truncated): %s\nEmit ONE corrected %s call with valid syntax.", toolName, truncateRunes(lastOut, 400), truncateRunes(origArgs, 700), toolName)
+		body, _ := json.Marshal(map[string]interface{}{
+			"model": model,
+			"messages": []map[string]string{
+				{"role": "system", "content": ring0Root},
+				{"role": "system", "content": sacCard.Render()},
+				{"role": "user", "content": prompt},
+			},
+			"tools":       forkTools,
+			"max_tokens":  1536,
+			"temperature": temp,
+			"stream":      false,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream, bytes.NewReader(body))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		resp.Body.Close()
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					ToolCalls []struct {
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(raw, &parsed) != nil || len(parsed.Choices) == 0 || len(parsed.Choices[0].Message.ToolCalls) == 0 {
+			continue
+		}
+		tc := parsed.Choices[0].Message.ToolCalls[0].Function
+		if tc.Name != "patch_file" && tc.Name != "replace_lines" {
+			continue
+		}
+		out, diff, _, ok := s.execCoderToolWithMedia(ctx, workDir, tc.Name, tc.Arguments)
+		if ok && !hasVerifyEditError(out) {
+			return out, diff, true, fmt.Sprintf("passed@%.2f", temp)
+		}
+		lastOut = out
+	}
+	_ = restorePreEditSnapshot(preSnap)
+	return lastOut + "\n[verify_edit fork] All retries failed; pre-edit snapshot restored.", "", false, "reverted"
+}
+
+type coderToolReceipt struct {
+	Tool      string
+	OK        bool
+	VerifyErr bool
+	Summary   string
+}
+
+func buildGroundingReceipt(job JobTask, execs []coderToolReceipt, verifyErr, forkNote string) (string, string) {
+	editsOK := 0
+	verifyStatus := "NONE"
+	cmdStatus := "none"
+	anyVerifyFail := false
+	anyCmdFail := false
+	for _, ex := range execs {
+		if ex.Tool == "patch_file" || ex.Tool == "replace_lines" || ex.Tool == "batch_ops" {
+			if ex.VerifyErr {
+				anyVerifyFail = true
+				verifyStatus = "FAIL"
+			} else if ex.OK && (ex.Tool == "patch_file" || ex.Tool == "replace_lines") {
+				editsOK++
+				if !anyVerifyFail {
+					verifyStatus = "PASS"
+				}
+			}
+		}
+		if ex.Tool == "run_cmd" {
+			if ex.OK {
+				if !anyCmdFail {
+					cmdStatus = "PASS"
+				}
+			} else {
+				anyCmdFail = true
+				cmdStatus = "FAIL"
+			}
+		}
+	}
+	if forkNote == "" {
+		forkNote = "none"
+	}
+	checks := "OK"
+	if verifyErr != "" {
+		checks = truncateRunes(verifyErr, 180)
+	}
+	mood := "[thinking]"
+	if verifyErr != "" || anyVerifyFail || anyCmdFail {
+		mood = "[alert]"
+	} else if editsOK > 0 || verifyErr == "" {
+		mood = "[happy]"
+	}
+	target := job.TargetFile
+	if target == "" {
+		target = "-"
+	}
+	receipt := fmt.Sprintf("[GROUNDING RECEIPT]\nJob: %s (%s) | Target: %s\nEdits Applied: %d | verify_edit: %s | Fork: %s\nChecks: %s | run_cmd: %s\nMood: %s",
+		job.ID, truncateRunes(job.Title, 48), target, editsOK, verifyStatus, forkNote, checks, cmdStatus, mood)
+	return receipt, mood
 }

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -1106,6 +1107,53 @@ func runBuiltInSelfTest() error {
 			if findings, ok := diffDirty["secret_findings"].([]SecretFinding); !ok || len(findings) == 0 {
 				return fmt.Errorf("expected real secret in app.go diff to be flagged")
 			}
+			return nil
+		}},
+		{"27_v32_batch_ops_pipeline", func() error {
+			wsDir := filepath.Join(tmpDir, "v32_batch_ws")
+			if err := os.MkdirAll(wsDir, 0755); err != nil { return err }
+			sampleGo := filepath.Join(wsDir, "sample.go")
+			if err := os.WriteFile(sampleGo, []byte("package main\n\nfunc batchDemo() int {\n\treturn 42\n}\n"), 0644); err != nil { return err }
+			okArgs, _ := json.Marshal(map[string]interface{}{"ops": []map[string]interface{}{{"tool": "map_symbols", "args": map[string]interface{}{"path": "sample.go"}}, {"tool": "scan_file", "args": map[string]interface{}{"path": "sample.go", "query": "batchDemo"}}, {"tool": "read_lines", "args": map[string]interface{}{"path": "sample.go", "start_line": 1, "end_line": 5}}, {"tool": "who_calls_this", "args": map[string]interface{}{"symbol": "batchDemo"}}}})
+			out, _, ok := srv.execCoderTool(context.Background(), wsDir, "batch_ops", string(okArgs))
+			if !ok || !strings.Contains(out, "[batch_ops 4/4") || !strings.Contains(out, "batchDemo") { return fmt.Errorf("batch_ops read pipeline failed: ok=%v out=%s", ok, out) }
+			badPatchArgs, _ := json.Marshal(map[string]interface{}{"ops": []map[string]interface{}{{"tool": "patch_file", "args": map[string]interface{}{"path": "sample.go", "old_text": "return 42", "new_text": "return ("}}, {"tool": "scan_file", "args": map[string]interface{}{"path": "sample.go", "query": "batchDemo"}}}})
+			outBad, _, okBad := srv.execCoderTool(context.Background(), wsDir, "batch_ops", string(badPatchArgs))
+			if okBad || !strings.Contains(outBad, "SHORT-CIRCUIT") { return fmt.Errorf("expected batch_ops short-circuit, got ok=%v out=%s", okBad, outBad) }
+			return nil
+		}},
+		{"28_v32_sac_state_compaction", func() error {
+			if !defaultConfig().SACMode { return fmt.Errorf("expected defaultConfig().SACMode=true") }
+			ring0 := srv.buildRing0RootPrefix("sac-repo", "fix parser")
+			card := newSACStateCard("Fix parser edge case")
+			card.RecordFact("sample.go L1..L40 defines parse()")
+			card.RecordSteering("actually focus on error handling instead")
+			bigDump := "L1: " + strings.Repeat("const filler = 12345;\n", 180)
+			msgs := []map[string]interface{}{{"role": "system", "content": ring0}, {"role": "user", "content": "Task: Fix parser"}, {"role": "tool", "content": bigDump}, {"role": "assistant", "content": "Next."}}
+			compacted := compactCoderMessagesSAC(msgs, card, 6400)
+			if !strings.Contains(extractText(compacted[1]["content"]), "[SAC STATE CARD]") { return fmt.Errorf("missing SAC STATE CARD") }
+			return nil
+		}},
+		{"29_v32_tier0_voice_fastpath", func() error {
+			var gpuHits atomic.Int64
+			zeroMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { gpuHits.Add(1); http.Error(w, "no gpu", 500) }))
+			defer zeroMock.Close()
+			cfgV := defaultConfig(); cfgV.Backend = zeroMock.URL; cfgV.V3Part2.PagesDir = filepath.Join(tmpDir, "pages_t0"); cfgV.V3Part2.StatsFile = filepath.Join(tmpDir, "stats_t0.json")
+			csV := NewConfigStore(filepath.Join(tmpDir, "cfg_t0.json")); _ = csV.Save(cfgV)
+			srvV := NewProxyServer(csV, NewPageManager(cfgV.V3Part2.PagesDir), NewStatsStore(cfgV.V3Part2.StatsFile), NewWatchdog(csV, NewLogRing(20)))
+			proxyV := httptest.NewServer(srvV.Routes()); defer proxyV.Close()
+			vBody, _ := json.Marshal(map[string]interface{}{"model": "bonsai", "voice_mode": true, "messages": []map[string]string{{"role": "user", "content": "what is the coder status?"}}})
+			resp, err := http.Post(proxyV.URL+"/v1/chat/completions", "application/json", bytes.NewReader(vBody))
+			if err != nil { return err }; resp.Body.Close()
+			if resp.Header.Get("X-Voice-Tier") != "tier0-fastpath" || gpuHits.Load() != 0 { return fmt.Errorf("Tier-0 voice failed") }
+			return nil
+		}},
+		{"30_skill_playbook_distillation_and_curator", func() error {
+			skDir := filepath.Join(tmpDir, "skill_ws")
+			_ = os.MkdirAll(skDir, 0755)
+			ms := NewMemoryStore(filepath.Join(tmpDir, "mem_sk.json"))
+			sk := ms.DistillSkillPlaybook(skDir, "Fix handler race", []string{"map_symbols", "patch_file", "verify_edit PASS"}, "handlers.go")
+			if sk.ID == "" || len(ms.SearchSkills(skDir, "handler race", 2)) == 0 { return fmt.Errorf("skill distill/recall failed") }
 			return nil
 		}},
 	}
