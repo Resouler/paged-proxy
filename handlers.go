@@ -2549,7 +2549,7 @@ func coalesceLeadingSystemMessages(generic map[string]interface{}) []byte {
 	}
 	var sysParts []string
 	var rest []interface{}
-	for i, raw := range msgs {
+	for _, raw := range msgs {
 		m, ok := raw.(map[string]interface{})
 		if ok && strings.EqualFold(fmt.Sprint(m["role"]), "system") {
 			if txt := strings.TrimSpace(extractText(m["content"])); txt != "" {
