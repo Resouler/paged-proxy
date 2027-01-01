@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -157,6 +158,7 @@ type ProxyConfig struct {
 	PageMaxTokens         int                     `json:"page_max_tokens"`
 	MaxTokens             int                     `json:"max_tokens"`
 	DisablePageThink      bool                    `json:"disable_page_thinking"`
+	SACMode               bool                    `json:"sac_mode"`
 	Temperature           float64                 `json:"temperature"`
 	TimeoutSeconds        int                     `json:"timeout_seconds"`
 	PagePromptPrefix      string                  `json:"page_prompt_prefix"`
@@ -269,6 +271,7 @@ func defaultConfig() ProxyConfig {
 		PageMaxTokens:         1536,
 		MaxTokens:             -1,
 		DisablePageThink:      true,
+		SACMode:              true,
 		Temperature:           0.0,
 		TimeoutSeconds:        600,
 		PagePromptPrefix: "Keep thinking brief. Output ONLY exact verbatim lines, functions, or facts from this page that answer the Question below.\n" +

@@ -572,9 +572,450 @@ func (s *ProxyServer) resolveMemoryWorkDir(cfg ProxyConfig, repo string) string 
 	return ""
 }
 
+type SkillPlaybook struct {
+	Slug       string    `json:"slug"`
+	Name       string    `json:"name"`
+	Triggers   []string  `json:"triggers,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastUsedAt time.Time `json:"last_used_at,omitempty"`
+	UseCount   int       `json:"use_count"`
+	Body       string    `json:"body"`
+	Path       string    `json:"path"`
+}
+
+type CurateReport struct {
+	WorkDir        string   `json:"work_dir,omitempty"`
+	LessonsBefore  int      `json:"lessons_before"`
+	LessonsAfter   int      `json:"lessons_after"`
+	LessonsDeduped int      `json:"lessons_deduped"`
+	SkillsChecked  int      `json:"skills_checked"`
+	SkillsArchived int      `json:"skills_archived"`
+	ArchivedFiles  []string `json:"archived_files,omitempty"`
+}
+
+var lessonDatePrefixRe = regexp.MustCompile(`^\[\d{4}-\d{2}-\d{2}\]\s*`)
+
+func workspaceSkillsDir(workDir string) string {
+	return filepath.Join(workDir, ".paged_proxy_undo", "skills")
+}
+
+func workspaceSkillsArchiveDir(workDir string) string {
+	return filepath.Join(workDir, ".paged_proxy_undo", "skills", "archive")
+}
+
+func slugifySkillName(name string) string {
+	var sb strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && sb.Len() > 0 {
+			sb.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(sb.String(), "-")
+	if slug == "" {
+		return "skill"
+	}
+	if len(slug) > 48 {
+		slug = strings.Trim(slug[:48], "-")
+	}
+	return slug
+}
+
+func formatSkillMarkdown(sk SkillPlaybook) string {
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	fmt.Fprintf(&sb, "name: %s\n", strings.ReplaceAll(strings.TrimSpace(sk.Name), "\n", " "))
+	sb.WriteString("triggers: [")
+	sb.WriteString(strings.Join(sk.Triggers, ", "))
+	sb.WriteString("]\n")
+	created := sk.CreatedAt.UTC()
+	if created.IsZero() {
+		created = time.Now().UTC()
+	}
+	fmt.Fprintf(&sb, "created_at: %s\n", created.Format(time.RFC3339))
+	if !sk.LastUsedAt.IsZero() {
+		fmt.Fprintf(&sb, "last_used_at: %s\n", sk.LastUsedAt.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintf(&sb, "use_count: %d\n", sk.UseCount)
+	sb.WriteString("---\n\n")
+	sb.WriteString(strings.TrimSpace(sk.Body))
+	sb.WriteByte('\n')
+	return sb.String()
+}
+
+func parseSkillMarkdown(raw, fullPath string) (SkillPlaybook, bool) {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	if !strings.HasPrefix(norm, "---\n") {
+		return SkillPlaybook{}, false
+	}
+	rest := norm[4:]
+	endIdx := strings.Index(rest, "\n---")
+	if endIdx < 0 {
+		return SkillPlaybook{}, false
+	}
+	fm := rest[:endIdx]
+	body := strings.TrimSpace(rest[endIdx+4:])
+	slug := strings.TrimSuffix(filepath.Base(fullPath), filepath.Ext(fullPath))
+	sk := SkillPlaybook{Slug: slug, Body: body, Path: fullPath}
+	for _, ln := range strings.Split(fm, "\n") {
+		k, v, ok := strings.Cut(ln, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		switch key {
+		case "name":
+			sk.Name = strings.Trim(val, `"'`)
+		case "triggers":
+			val = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(val, "["), "]"))
+			if val != "" {
+				for _, t := range strings.Split(val, ",") {
+					if ct := strings.Trim(strings.TrimSpace(t), `"'`); ct != "" {
+						sk.Triggers = append(sk.Triggers, ct)
+					}
+				}
+			}
+		case "created_at":
+			if ts, err := time.Parse(time.RFC3339, strings.Trim(val, `"'`)); err == nil {
+				sk.CreatedAt = ts
+			}
+		case "last_used_at":
+			if ts, err := time.Parse(time.RFC3339, strings.Trim(val, `"'`)); err == nil {
+				sk.LastUsedAt = ts
+			}
+		case "use_count":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				sk.UseCount = n
+			}
+		}
+	}
+	if sk.Name == "" {
+		sk.Name = slug
+	}
+	return sk, true
+}
+
+func readSkillPlaybooks(workDir string) []SkillPlaybook {
+	if strings.TrimSpace(workDir) == "" {
+		return nil
+	}
+	dir := workspaceSkillsDir(workDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []SkillPlaybook
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		sk, ok := parseSkillMarkdown(string(raw), full)
+		if !ok {
+			continue
+		}
+		if sk.CreatedAt.IsZero() {
+			if info, err := e.Info(); err == nil {
+				sk.CreatedAt = info.ModTime().UTC()
+			}
+		}
+		out = append(out, sk)
+	}
+	return out
+}
+
+func (ms *MemoryStore) DistillSkillPlaybook(workDir, name string, triggers, steps []string) (SkillPlaybook, error) {
+	if strings.TrimSpace(workDir) == "" {
+		return SkillPlaybook{}, fmt.Errorf("workspace directory required")
+	}
+	cleanName := strings.TrimSpace(ms.scrub(name))
+	if cleanName == "" {
+		return SkillPlaybook{}, fmt.Errorf("skill name required")
+	}
+	var cleanTriggers []string
+	for _, t := range triggers {
+		if ct := strings.TrimSpace(ms.scrub(t)); ct != "" {
+			cleanTriggers = append(cleanTriggers, ct)
+		}
+	}
+	var bodyLines []string
+	for i, st := range steps {
+		if cs := strings.TrimSpace(ms.scrub(st)); cs != "" {
+			bodyLines = append(bodyLines, fmt.Sprintf("%d. %s", i+1, cs))
+		}
+	}
+	if len(bodyLines) == 0 {
+		return SkillPlaybook{}, fmt.Errorf("at least one workflow step required")
+	}
+	slug := slugifySkillName(cleanName)
+	dir := workspaceSkillsDir(workDir)
+	full := filepath.Join(dir, slug+".md")
+	sk := SkillPlaybook{
+		Slug:      slug,
+		Name:      cleanName,
+		Triggers:  cleanTriggers,
+		CreatedAt: time.Now().UTC(),
+		UseCount:  0,
+		Body:      strings.Join(bodyLines, "\n"),
+		Path:      full,
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return SkillPlaybook{}, err
+	}
+	if err := os.WriteFile(full, []byte(formatSkillMarkdown(sk)), 0644); err != nil {
+		return SkillPlaybook{}, err
+	}
+	return sk, nil
+}
+
+func (ms *MemoryStore) ListSkills(workDir, query string) []MemoryEntry {
+	skills := readSkillPlaybooks(workDir)
+	if len(skills) == 0 {
+		return []MemoryEntry{}
+	}
+	wsName := filepath.Base(workDir)
+	build := func(sk SkillPlaybook) MemoryEntry {
+		summary := strings.TrimSpace(strings.ReplaceAll(sk.Body, "\n", " | "))
+		if len(summary) > 220 {
+			summary = summary[:217] + "..."
+		}
+		updated := sk.LastUsedAt
+		if updated.IsZero() {
+			updated = sk.CreatedAt
+		}
+		return MemoryEntry{
+			ID:        "skill_" + sk.Slug,
+			Kind:      "skill",
+			Workspace: wsName,
+			Title:     sk.Name,
+			Content:   summary,
+			Tags:      sk.Triggers,
+			Source:    ".paged_proxy_undo/skills/" + sk.Slug + ".md",
+			CreatedAt: sk.CreatedAt,
+			UpdatedAt: updated,
+		}
+	}
+	if strings.TrimSpace(query) == "" {
+		sort.SliceStable(skills, func(i, j int) bool {
+			return skills[i].CreatedAt.After(skills[j].CreatedAt)
+		})
+		out := make([]MemoryEntry, 0, len(skills))
+		for _, sk := range skills {
+			out = append(out, build(sk))
+		}
+		return out
+	}
+	docs := make([]string, len(skills))
+	for i, sk := range skills {
+		docs[i] = sk.Name + " " + strings.Join(sk.Triggers, " ") + " " + sk.Body
+	}
+	indices := bm25Rank(docs, query, len(skills))
+	out := make([]MemoryEntry, 0, len(indices))
+	for _, idx := range indices {
+		out = append(out, build(skills[idx]))
+	}
+	return out
+}
+
+func (ms *MemoryStore) RecallSkills(workDir, query string, topK, maxChars int) []string {
+	if topK <= 0 {
+		topK = 2
+	}
+	if maxChars <= 0 {
+		maxChars = 600
+	}
+	skills := readSkillPlaybooks(workDir)
+	if len(skills) == 0 || strings.TrimSpace(query) == "" {
+		return nil
+	}
+	docs := make([]string, len(skills))
+	for i, sk := range skills {
+		docs[i] = sk.Name + " " + strings.Join(sk.Triggers, " ") + " " + sk.Body
+	}
+	indices := bm25Rank(docs, query, topK)
+	var out []string
+	used := 0
+	now := time.Now().UTC()
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for _, idx := range indices {
+		sk := skills[idx]
+		snippet := fmt.Sprintf("[Skill: %s] %s", sk.Name, strings.ReplaceAll(sk.Body, "\n", " "))
+		if used+len(snippet) > maxChars {
+			if len(out) == 0 && maxChars > 20 {
+				out = append(out, snippet[:maxChars-3]+"...")
+			}
+			break
+		}
+		sk.UseCount++
+		sk.LastUsedAt = now
+		_ = os.WriteFile(sk.Path, []byte(formatSkillMarkdown(sk)), 0644)
+		out = append(out, snippet)
+		used += len(snippet) + 2
+	}
+	return out
+}
+
+func (ms *MemoryStore) DeleteSkill(workDir, idOrSlug string) bool {
+	if strings.TrimSpace(workDir) == "" {
+		return false
+	}
+	slug := strings.TrimPrefix(strings.TrimSpace(idOrSlug), "skill_")
+	slug = slugifySkillName(slug)
+	p := filepath.Join(workspaceSkillsDir(workDir), slug+".md")
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return os.Remove(p) == nil
+}
+
+func lessonJaccard(a, b string) float64 {
+	ta := tokenizeMemoryBM25(lessonDatePrefixRe.ReplaceAllString(a, ""))
+	tb := tokenizeMemoryBM25(lessonDatePrefixRe.ReplaceAllString(b, ""))
+	if len(ta) == 0 || len(tb) == 0 {
+		return 0
+	}
+	setA := make(map[string]bool, len(ta))
+	for _, t := range ta {
+		setA[t] = true
+	}
+	setB := make(map[string]bool, len(tb))
+	for _, t := range tb {
+		setB[t] = true
+	}
+	inter := 0
+	for t := range setA {
+		if setB[t] {
+			inter++
+		}
+	}
+	union := len(setA) + len(setB) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func (ms *MemoryStore) CurateMemory(workDir string, now time.Time) (CurateReport, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	report := CurateReport{WorkDir: workDir}
+	if strings.TrimSpace(workDir) == "" {
+		return report, fmt.Errorf("workspace directory required")
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+
+	lessons := readLessonLines(workDir)
+	report.LessonsBefore = len(lessons)
+	if len(lessons) > 0 {
+		keptRev := make([]string, 0, len(lessons))
+		for i := len(lessons) - 1; i >= 0; i-- {
+			cand := lessons[i]
+			candNorm := strings.ToLower(strings.TrimSpace(lessonDatePrefixRe.ReplaceAllString(cand, "")))
+			dup := false
+			for _, k := range keptRev {
+				kNorm := strings.ToLower(strings.TrimSpace(lessonDatePrefixRe.ReplaceAllString(k, "")))
+				if candNorm == kNorm || lessonJaccard(cand, k) >= 0.78 {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				keptRev = append(keptRev, cand)
+			}
+		}
+		kept := make([]string, len(keptRev))
+		for i := range keptRev {
+			kept[i] = "- " + keptRev[len(keptRev)-1-i]
+		}
+		report.LessonsAfter = len(kept)
+		report.LessonsDeduped = report.LessonsBefore - report.LessonsAfter
+		if report.LessonsDeduped > 0 {
+			_ = os.MkdirAll(filepath.Dir(workspaceLessonsPath(workDir)), 0755)
+			_ = os.WriteFile(workspaceLessonsPath(workDir), []byte(strings.Join(kept, "\n")+"\n"), 0644)
+		}
+	}
+
+	skills := readSkillPlaybooks(workDir)
+	report.SkillsChecked = len(skills)
+	const staleThreshold = 14 * 24 * time.Hour
+	for _, sk := range skills {
+		ref := sk.LastUsedAt
+		if ref.IsZero() {
+			ref = sk.CreatedAt
+		}
+		if !ref.IsZero() && now.Sub(ref) > staleThreshold {
+			archDir := workspaceSkillsArchiveDir(workDir)
+			if err := os.MkdirAll(archDir, 0755); err != nil {
+				return report, err
+			}
+			dst := filepath.Join(archDir, filepath.Base(sk.Path))
+			if err := os.Rename(sk.Path, dst); err == nil {
+				report.SkillsArchived++
+				report.ArchivedFiles = append(report.ArchivedFiles, filepath.Base(sk.Path))
+			}
+		}
+	}
+	return report, nil
+}
+
+func (s *ProxyServer) handleMemoryCurate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.memory == nil {
+		http.Error(w, "memory store unavailable", http.StatusInternalServerError)
+		return
+	}
+	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+	if repo == "" {
+		var req struct {
+			Repo      string `json:"repo"`
+			Workspace string `json:"workspace"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
+		repo = strings.TrimSpace(req.Repo)
+		if repo == "" {
+			repo = strings.TrimSpace(req.Workspace)
+		}
+	}
+	workDir := s.resolveMemoryWorkDir(s.cfgStore.Get(), repo)
+	if workDir == "" {
+		http.Error(w, "workspace repo required or not found", http.StatusBadRequest)
+		return
+	}
+	report, err := s.memory.CurateMemory(workDir, time.Now().UTC())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":     true,
+		"repo":   repo,
+		"report": report,
+	})
+}
+
 func (s *ProxyServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 	if s.memory == nil {
 		http.Error(w, "memory store unavailable", http.StatusInternalServerError)
+		return
+	}
+	if r.URL.Path == "/v1/memory/curate" {
+		s.handleMemoryCurate(w, r)
 		return
 	}
 	cfg := s.cfgStore.Get()
@@ -613,17 +1054,28 @@ func (s *ProxyServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		} else {
 			lessons = []MemoryEntry{}
 		}
+		var skills []MemoryEntry
+		if (kind == "" || kind == "skill") && workDir != "" {
+			skills = s.memory.ListSkills(workDir, q)
+			if limit > 0 && len(skills) > limit {
+				skills = skills[:limit]
+			}
+		} else {
+			skills = []MemoryEntry{}
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"memories": memories,
 			"lessons":  lessons,
+			"skills":   skills,
 			"repo":     repo,
 			"query":    q,
-			"total":    len(memories) + len(lessons),
+			"total":    len(memories) + len(lessons) + len(skills),
 		})
 		return
 
 	case http.MethodPost:
 		var req struct {
+			Action    string   `json:"action"`
 			ID        string   `json:"id"`
 			Kind      string   `json:"kind"`
 			Repo      string   `json:"repo"`
@@ -632,6 +1084,7 @@ func (s *ProxyServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 			Content   string   `json:"content"`
 			Tags      []string `json:"tags"`
 			Source    string   `json:"source"`
+			Steps     []string `json:"steps"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
 			http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
@@ -641,7 +1094,39 @@ func (s *ProxyServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		if repo == "" {
 			repo = strings.TrimSpace(req.Workspace)
 		}
+		if strings.EqualFold(strings.TrimSpace(req.Action), "curate") {
+			workDir := s.resolveMemoryWorkDir(cfg, repo)
+			if workDir == "" {
+				http.Error(w, "workspace repo required or not found", http.StatusBadRequest)
+				return
+			}
+			report, err := s.memory.CurateMemory(workDir, time.Now().UTC())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "repo": repo, "report": report})
+			return
+		}
 		kind := strings.ToLower(strings.TrimSpace(req.Kind))
+		if kind == "skill" {
+			workDir := s.resolveMemoryWorkDir(cfg, repo)
+			if workDir == "" {
+				http.Error(w, "workspace repo required or not found", http.StatusBadRequest)
+				return
+			}
+			steps := req.Steps
+			if len(steps) == 0 && strings.TrimSpace(req.Content) != "" {
+				steps = strings.Split(strings.TrimSpace(req.Content), "\n")
+			}
+			sk, err := s.memory.DistillSkillPlaybook(workDir, req.Title, req.Tags, steps)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "kind": "skill", "repo": repo, "skill": sk})
+			return
+		}
 		if kind == "lesson" {
 			if workDir := s.resolveMemoryWorkDir(cfg, repo); workDir != "" {
 				if err := s.memory.AppendLesson(workDir, req.Content); err != nil {
@@ -711,6 +1196,11 @@ func (s *ProxyServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		if kind == "lesson" || strings.HasPrefix(target, "lesson_") {
 			if workDir := s.resolveMemoryWorkDir(cfg, repo); workDir != "" {
 				deleted = s.memory.DeleteLesson(workDir, target)
+			}
+		}
+		if !deleted && (kind == "skill" || strings.HasPrefix(target, "skill_")) {
+			if workDir := s.resolveMemoryWorkDir(cfg, repo); workDir != "" {
+				deleted = s.memory.DeleteSkill(workDir, target)
 			}
 		}
 		if !deleted {
