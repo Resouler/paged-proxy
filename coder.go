@@ -2505,8 +2505,8 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 	}
 	ring0 := s.buildRing0RootPrefix(strings.TrimSpace(req.Repo), lastUserForRing0)
 	msgs := make([]map[string]any, 0, len(req.Messages)+3)
-	msgs = append(msgs, map[string]any{"role": "system", "content": ring0})
-	msgs = append(msgs, map[string]any{"role": "system", "content": sysPrompt})
+	mergedSys := strings.TrimSpace(ring0 + "\n\n" + sysPrompt)
+	if mergedSys != "" { msgs = append(msgs, map[string]any{"role": "system", "content": mergedSys}) }
 	for _, m := range req.Messages {
 		text := strings.TrimSpace(extractText(m.Content))
 		if text == "" && !contentHasImageURL(m.Content) {
