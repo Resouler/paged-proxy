@@ -7,35 +7,29 @@
         <span class="pa-loader-text">Summoning 3D Shell...</span>
       </div>
     </div>
-
     <div class="pa-hud-overlay">
-      <div class="pa-head pa-glass">
-        <div class="pa-title-wrap">
-          <span class="pa-title">👻 Page 🐢</span>
-          <span id="pageAvatarMoodBadge" class="pa-mood-badge">neutral</span>
+      <div class="pa-top-stack">
+        <div class="pa-head pa-glass">
+          <div id="pageAvatarMoodBadge" class="pa-mood-badge">neutral</div>
+          <div class="pa-dock-btns">
+            <button type="button" id="pageAvatarDockLeftBtn" title="Dock Left Gutter" onclick="pageAvatarSetDock('left')">&#x25E7;</button>
+            <button type="button" id="pageAvatarDockRightBtn" title="Dock Right Gutter" onclick="pageAvatarSetDock('right')">&#x25E8;</button>
+            <button type="button" id="pageAvatarDockCoderBtn" title="Snap Above Coder" onclick="pageAvatarSetDock('coder')">&#x1F4CC;</button>
+            <button type="button" id="pageAvatarMinBtn" title="Minimize" onclick="pageAvatarToggleMin()">&#x2014;</button>
+          </div>
         </div>
-        <div class="pa-dock-btns">
-          <button type="button" id="pageAvatarDockLeftBtn" title="Dock Left Gutter" onclick="pageAvatarSetDock('left')">◧</button>
-          <button type="button" id="pageAvatarDockRightBtn" title="Dock Right Gutter" onclick="pageAvatarSetDock('right')">◨</button>
-          <button type="button" id="pageAvatarDockCoderBtn" title="Snap Above Coder" onclick="pageAvatarSetDock('coder')">📌</button>
-          <button type="button" id="pageAvatarMinBtn" title="Minimize" onclick="pageAvatarToggleMin()">—</button>
+        <div id="pageAvatarSpeech" class="pa-speech pa-glass">
+          <div id="pageAvatarStatusText" class="pa-status-text">Ready in the workshop gutter.</div>
+          <pre id="pageAvatarDiffBox" class="pa-diff-box" style="display:none;"></pre>
         </div>
       </div>
-
+      <div class="pa-nameplate" aria-hidden="true">PAGE</div>
       <div class="pa-bottom-stack">
-        <div class="pa-meta-row">
-          <div id="pageAvatarSpeech" class="pa-speech pa-glass">
-            <div id="pageAvatarStatusText" class="pa-status-text">Ready in the workshop gutter.</div>
-            <pre id="pageAvatarDiffBox" class="pa-diff-box" style="display:none;"></pre>
-          </div>
-          <span id="pageAvatarVramPill" class="pa-vram-pill pa-glass">0.00 GB VRAM</span>
-        </div>
-
         <div id="pageAvatarMemDrawer" class="pa-mem-drawer pa-glass" style="display:none;">
           <div class="pa-mem-head">
             <input id="pageAvatarMemSearch" type="text" placeholder="Search memory / lessons..." oninput="pageAvatarLoadMemory()" />
             <button type="button" onclick="pageAvatarLoadMemory()" title="Refresh">Refresh</button>
-            <button type="button" class="pa-mem-close" onclick="pageAvatarToggleMemory()" title="Close Memory Drawer">✕</button>
+            <button type="button" class="pa-mem-close" onclick="pageAvatarToggleMemory()" title="Close Memory Drawer">&#x2715;</button>
           </div>
           <div class="pa-mem-add">
             <select id="pageAvatarMemKind" title="Entry type">
@@ -47,16 +41,14 @@
           </div>
           <div id="pageAvatarMemList" class="pa-mem-list"></div>
         </div>
-
         <div class="pa-controls pa-glass">
-          <button type="button" id="pageAvatarPTTBtn" class="pa-ptt-btn" title="Hold to Talk (mic -> Whisper -> Ask Page -> Piper)">🎙️ Hold to Talk</button>
+          <button type="button" id="pageAvatarPTTBtn" class="pa-ptt-btn" title="Hold to Talk">&#x1F3A4; Hold to Talk</button>
           <button type="button" id="pageAvatarWatchBtn" onclick="pageAvatarToggleScreenWatch()" title="Share live screen frame (896px, 0GB VRAM)">Watch Screen</button>
-        <button type="button" id="pageAvatarVoiceBtn" onclick="pageAvatarCycleVoiceMode()" title="Cycle Voice Output Mode">Offline CPU</button>
-          <button type="button" id="pageAvatarMemBtn" onclick="pageAvatarToggleMemory()" title="Open Workshop Memory Drawer">🧠 Memory</button>
+          <button type="button" id="pageAvatarVoiceBtn" onclick="pageAvatarCycleVoiceMode()" title="Cycle Voice Output Mode">Offline CPU</button>
+          <button type="button" id="pageAvatarMemBtn" onclick="pageAvatarToggleMemory()" title="Open Workshop Memory Drawer">&#x1F9E0; Memory</button>
         </div>
       </div>
     </div>
-
     <audio id="pageAvatarAudioEl" preload="none" style="display:none;"></audio>
   </section>
 
