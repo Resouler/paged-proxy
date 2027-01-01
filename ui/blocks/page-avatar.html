@@ -70,14 +70,17 @@
 
   let dockMode = 'right';
   const fpsSteps = [24, 15, 10, 0, 60];
-  let vrmTargetFps = parseInt(localStorage.getItem('pa_vrm_fps') || '30', 10) || 30;
+  let _savedFps = NaN;
+  try { _savedFps = parseInt(localStorage.getItem('pa_vrm_fps'), 10); } catch (_) {}
+  let vrmTargetFps = Number.isNaN(_savedFps) ? 30 : Math.max(0, _savedFps);
   window.pageAvatarCycleFps = function() {
     const idx = fpsSteps.indexOf(vrmTargetFps);
     vrmTargetFps = fpsSteps[(idx + 1) % fpsSteps.length];
-    localStorage.setItem('pa_vrm_fps', String(vrmTargetFps));
+    try { localStorage.setItem('pa_vrm_fps', String(vrmTargetFps)); } catch (_) {}
     const b = el('pageAvatarFpsBtn'); if (b) b.textContent = vrmTargetFps + ' FPS';
+    scheduleVrmLoop(true);
   };
-  setTimeout(() => { const b = el('pageAvatarFpsBtn'); if (b) b.textContent = vrmTargetFps + ' FPS'; }, 0);
+  setTimeout(() => { const b = el('pageAvatarFpsBtn'); if (b) b.textContent = vrmTargetFps + ' FPS'; scheduleVrmLoop(false); }, 0);
 
   let screenStream = null, screenVideo = null;
   window.pageAvatarToggleScreenWatch = async function() {
@@ -152,6 +155,14 @@
   let vrmHeadTilt = 0;
   let vrmMoodWeights = { happy: 0, relaxed: 0, surprised: 0, angry: 0 };
   let blinkVal = 0;
+  let renderTimerId = null;
+  let renderRafId = null;
+  let vrmNeedsRender = false;
+  let vrmLastW = 0;
+  let vrmLastH = 0;
+  let vrmLastDock = '';
+  let lastGutterSide = '';
+  let lastGutterOff = -1;
 
   try {
     const d = localStorage.getItem(DOCK_KEY);
@@ -165,6 +176,83 @@
 
   function isMobile() {
     return window.innerWidth < 900;
+  }
+
+  function getEffectiveFps() {
+    if (document.hidden) return 0;
+    const mobilePipOnly = isMobile() && dockMode !== 'coder' && !mobileExpanded;
+    if (mobilePipOnly) {
+      return isSpeaking ? Math.max(vrmTargetFps, 15) : Math.min(vrmTargetFps, 15);
+    }
+    if (minimized) return 0;
+    if (vrmActive) {
+      return isSpeaking ? Math.max(vrmTargetFps, 20) : vrmTargetFps;
+    }
+    return isSpeaking ? Math.max(vrmTargetFps, 15) : Math.min(vrmTargetFps, 15);
+  }
+
+  function stopRenderLoop() {
+    vrmNeedsRender = false;
+    if (renderTimerId !== null) {
+      clearTimeout(renderTimerId);
+      renderTimerId = null;
+    }
+    if (renderRafId !== null) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = null;
+    }
+  }
+
+  function scheduleVrmLoop(wake) {
+    if (wake) vrmNeedsRender = true;
+    const eff = getEffectiveFps();
+    if (eff <= 0 && !vrmNeedsRender) {
+      stopRenderLoop();
+      return;
+    }
+    if (wake && renderTimerId !== null) {
+      clearTimeout(renderTimerId);
+      renderTimerId = null;
+    }
+    if (renderTimerId !== null || renderRafId !== null) return;
+    if (wake || eff <= 0) {
+      renderRafId = requestAnimationFrame(renderLoop);
+    } else {
+      const wait = Math.max(12, Math.floor(1000 / eff) - 4);
+      renderTimerId = setTimeout(() => {
+        renderTimerId = null;
+        renderRafId = requestAnimationFrame(renderLoop);
+      }, wait);
+    }
+  }
+
+  function centerAvatarInGutter() {
+    const s = el('pageAvatarStage'), w = document.querySelector('.wrap');
+    if (!s || !w) return;
+    const isL = s.classList.contains('dock-left'), isR = s.classList.contains('dock-right');
+    if ((!isL && !isR) || window.innerWidth < 1360) {
+      if (lastGutterSide !== '') {
+        s.style.removeProperty('left');
+        s.style.removeProperty('right');
+        lastGutterSide = '';
+        lastGutterOff = -1;
+      }
+      return;
+    }
+    const r = w.getBoundingClientRect();
+    const g = isL ? Math.max(0, r.left) : Math.max(0, window.innerWidth - r.right);
+    const off = Math.max(12, Math.round((g - s.offsetWidth) / 2));
+    const side = isL ? 'left' : 'right';
+    if (side === lastGutterSide && off === lastGutterOff) return;
+    lastGutterSide = side;
+    lastGutterOff = off;
+    if (isL) {
+      s.style.setProperty('left', off + 'px', 'important');
+      s.style.setProperty('right', 'auto', 'important');
+    } else {
+      s.style.setProperty('right', off + 'px', 'important');
+      s.style.setProperty('left', 'auto', 'important');
+    }
   }
 
   function applyLayout() {
@@ -191,7 +279,9 @@
       const minBtn = el('pageAvatarMinBtn');
       if (minBtn) minBtn.textContent = minimized ? '▢' : '—';
       if (minimized) stage.classList.add('pa-minimized');
+      centerAvatarInGutter();
       if (vrmActive && vrmResizeFn) requestAnimationFrame(vrmResizeFn);
+      if (document.hidden || minimized) stopRenderLoop(); else scheduleVrmLoop(true);
       return;
     }
 
@@ -205,7 +295,9 @@
         if (pip) pip.style.display = 'none';
         const minBtn = el('pageAvatarMinBtn');
         if (minBtn) minBtn.textContent = '×';
-        if (vrmActive && vrmResizeFn) requestAnimationFrame(vrmResizeFn);
+        centerAvatarInGutter();
+      if (vrmActive && vrmResizeFn) requestAnimationFrame(vrmResizeFn);
+      if (document.hidden || minimized) stopRenderLoop(); else scheduleVrmLoop(true);
       } else {
         stage.style.display = 'none';
         if (pip) {
@@ -221,7 +313,9 @@
     const minBtn = el('pageAvatarMinBtn');
     if (minBtn) minBtn.textContent = minimized ? '▢' : '—';
     if (minimized) stage.classList.add('pa-minimized');
-    if (vrmActive && vrmResizeFn) requestAnimationFrame(vrmResizeFn);
+    centerAvatarInGutter();
+      if (vrmActive && vrmResizeFn) requestAnimationFrame(vrmResizeFn);
+      if (document.hidden || minimized) stopRenderLoop(); else scheduleVrmLoop(true);
   }
 
   function updateVoiceBtn() {
@@ -245,6 +339,7 @@
   }
 
   function setMood(nextMood, autoResetMs) {
+    const prevMood = mood;
     mood = nextMood || 'neutral';
     const badge = el('pageAvatarMoodBadge');
     if (badge) {
@@ -257,6 +352,7 @@
         if (!isSpeaking && !isRecording) setMood('neutral', 0);
       }, autoResetMs);
     }
+    if (mood !== prevMood) scheduleVrmLoop(true);
   }
 
   function setSnippet(statusText, diffText, nextMood) {
@@ -327,21 +423,25 @@
       const url = URL.createObjectURL(blob);
       audioEl.src = url;
       isSpeaking = true;
+      scheduleVrmLoop(true);
       audioEl.onended = () => {
         isSpeaking = false;
         mouthOpen = 0;
         URL.revokeObjectURL(url);
         setMood(parsed.mood || 'neutral', 3500);
+        scheduleVrmLoop(true);
       };
       audioEl.onerror = () => {
         isSpeaking = false;
         mouthOpen = 0;
         URL.revokeObjectURL(url);
+        scheduleVrmLoop(true);
       };
       await audioEl.play();
     } catch (e) {
       isSpeaking = false;
       setSnippet('Speech error: ' + e.message, '', 'alert');
+      scheduleVrmLoop(true);
     }
   }
 
@@ -784,6 +884,10 @@
     vrmRightUpperArm = null;
     vrmLeftLowerArm = null;
     vrmRightLowerArm = null;
+    vrmLastTs = 0;
+    vrmLastW = 0;
+    vrmLastH = 0;
+    vrmLastDock = '';
     setLoaderVisible(false);
     if (vrmResizeObs) { try { vrmResizeObs.disconnect(); } catch (_) {} vrmResizeObs = null; }
     if (vrmResizeFn) { window.removeEventListener('resize', vrmResizeFn); vrmResizeFn = null; }
@@ -792,6 +896,7 @@
     if (vrmRenderer) { try { vrmRenderer.dispose(); } catch (_) {} vrmRenderer = null; }
     const c2d = el('pageAvatarCanvas');
     if (c2d) c2d.style.display = '';
+    scheduleVrmLoop(true);
   }
 
   async function initVrmAvatar() {
@@ -829,15 +934,17 @@
 
       vrmRenderer = new THREE.WebGLRenderer({
         canvas: vrmCanvas,
-        alpha: true,
+        alpha: false,
         antialias: false,
+        stencil: false,
         powerPreference: 'low-power'
       });
-      vrmRenderer.setPixelRatio(1);
+      vrmRenderer.setPixelRatio(0.75);
+      vrmRenderer.shadowMap.enabled = false;
       if ('outputColorSpace' in vrmRenderer && THREE.SRGBColorSpace) {
         vrmRenderer.outputColorSpace = THREE.SRGBColorSpace;
       }
-      vrmRenderer.setClearColor(0x000000, 0);
+      vrmRenderer.setClearColor(0x090e14, 1);
       vrmCanvas.addEventListener('webglcontextlost', (e) => {
         e.preventDefault();
         teardownVrmFallback();
@@ -914,7 +1021,11 @@
         const rect = wrap.getBoundingClientRect();
         const w = Math.max(120, Math.round(rect.width || vrmCanvas.clientWidth || 290));
         const h = Math.max(120, Math.round(rect.height || vrmCanvas.clientHeight || 460));
-        vrmRenderer.setSize(w, h, false);
+        if (w === vrmLastW && h === vrmLastH && dockMode === vrmLastDock) return;
+        vrmLastW = w;
+        vrmLastH = h;
+        vrmLastDock = dockMode;
+        vrmRenderer.setSize(w, h, false); vrmCanvas.style.width = '100%'; vrmCanvas.style.height = '100%'; vrmCanvas.style.display = 'block';
         const aspect = w / h;
         vrmCamera.aspect = aspect;
 
@@ -936,6 +1047,7 @@
         vrmCamera.position.set(0, camY, dist);
         vrmCamera.lookAt(0, lookY, 0);
         vrmCamera.updateProjectionMatrix();
+        scheduleVrmLoop(true);
       };
       if (typeof ResizeObserver === 'function') {
         vrmResizeObs = new ResizeObserver(vrmResizeFn);
@@ -950,22 +1062,26 @@
     }
   }
 
-  function renderVrmFrame(now) {
+  function renderVrmFrame(now, forceSingle) {
     if (!vrmInstance || !vrmRenderer || !vrmScene || !vrmCamera) return;
+    if (document.hidden || minimized) return;
+    const effFps = isSpeaking ? Math.max(vrmTargetFps, 20) : vrmTargetFps;
+    if (effFps <= 0 && vrmRevealed && !forceSingle) return;
+    if (!forceSingle && vrmLastTs > 0 && effFps > 0 && (now - vrmLastTs) < (1000 / effFps) - 1.5) return;
     const dt = vrmLastTs > 0 ? Math.min(0.1, Math.max(0.001, (now - vrmLastTs) / 1000)) : 0.016;
     vrmLastTs = now;
 
     const em = vrmInstance.expressionManager;
     if (em) {
-      const mouthLevel = mouthOpen;
+      const mouthLevel = isSpeaking ? mouthOpen : 0;
       const ihMod = isSpeaking ? mouthLevel * (0.20 + 0.16 * Math.sin(now * 0.011)) : 0;
       const ouMod = isSpeaking ? mouthLevel * (0.14 + 0.12 * Math.cos(now * 0.0085)) : 0;
       em.setValue('aa', mouthLevel);
       em.setValue('ih', Math.max(0, Math.min(1, ihMod)));
       em.setValue('ou', Math.max(0, Math.min(1, ouMod)));
-      em.setValue('blink', mood === 'happy' ? Math.min(blinkVal, 0.2) : blinkVal);
+      em.setValue('blink', (forceSingle && effFps <= 0) ? 0 : (mood === 'happy' ? Math.min(blinkVal, 0.2) : blinkVal));
 
-      const lerp = Math.min(1, dt * 8);
+      const lerp = (forceSingle && effFps <= 0) ? 1 : Math.min(1, dt * 8);
       const currentMood = mood;
       vrmMoodWeights.happy += ((currentMood === 'happy' ? 0.85 : 0) - vrmMoodWeights.happy) * lerp;
       vrmMoodWeights.relaxed += ((currentMood === 'thinking' ? 0.65 : 0) - vrmMoodWeights.relaxed) * lerp;
@@ -978,27 +1094,33 @@
     }
 
     const tSec = now * 0.001;
-    const breath = Math.sin(tSec * 1.45) * 0.022;
+    const breath = (effFps <= 0) ? 0 : Math.sin(tSec * 1.45) * 0.022;
     if (vrmChestNode) {
       vrmChestNode.rotation.x = breath;
-      vrmChestNode.rotation.z = Math.sin(tSec * 0.68) * 0.012;
+      vrmChestNode.rotation.z = (effFps <= 0) ? 0 : Math.sin(tSec * 0.68) * 0.012;
     }
     if (vrmSpineNode) {
       vrmSpineNode.rotation.x = breath * 0.45;
-      vrmSpineNode.rotation.y = Math.sin(tSec * 0.5) * 0.016;
+      vrmSpineNode.rotation.y = (effFps <= 0) ? 0 : Math.sin(tSec * 0.5) * 0.016;
     }
 
-    applyRelaxedArmPose(tSec);
+    applyRelaxedArmPose(effFps <= 0 ? 0 : tSec);
 
     if (vrmHeadNode) {
       const tiltTarget = mood === 'thinking' ? 0.12 : (mood === 'happy' ? -0.045 : 0);
-      vrmHeadTilt += (tiltTarget - vrmHeadTilt) * Math.min(1, dt * 5);
+      vrmHeadTilt += (tiltTarget - vrmHeadTilt) * ((forceSingle && effFps <= 0) ? 1 : Math.min(1, dt * 5));
       vrmHeadNode.rotation.x = breath * 0.55 + (isSpeaking ? Math.sin(tSec * 7.5) * mouthOpen * 0.04 : 0) + (mood === 'thinking' ? -0.04 : 0);
-      vrmHeadNode.rotation.y = Math.sin(tSec * 0.78) * 0.035;
-      vrmHeadNode.rotation.z = vrmHeadTilt + Math.sin(tSec * 0.92) * 0.018;
+      vrmHeadNode.rotation.y = (effFps <= 0) ? 0 : Math.sin(tSec * 0.78) * 0.035;
+      vrmHeadNode.rotation.z = vrmHeadTilt + ((effFps <= 0) ? 0 : Math.sin(tSec * 0.92) * 0.018);
     }
 
-    vrmInstance.update(dt);
+    // Skip spring-bone physics when vrmTargetFps <= 10 (after initial reveal pose settles)
+    if (vrmRevealed && vrmTargetFps <= 10) {
+      if (em && typeof em.update === 'function') em.update();
+      if (vrmInstance.humanoid && typeof vrmInstance.humanoid.update === 'function') vrmInstance.humanoid.update();
+    } else {
+      vrmInstance.update(dt);
+    }
     vrmRenderer.render(vrmScene, vrmCamera);
 
     if (!vrmRevealed && vrmCanvas) {
@@ -1009,6 +1131,13 @@
   }
 
   function renderLoop(now) {
+    renderRafId = null;
+    const forceSingle = vrmNeedsRender;
+    vrmNeedsRender = false;
+    const eff = getEffectiveFps();
+    if (eff <= 0 && !forceSingle) {
+      return; // True idle sleep: zero timers, zero rAF, zero WebGL calls
+    }
     const mainC = el('pageAvatarCanvas');
     const pipC = el('pageAvatarPipCanvas');
     const wrap = el('pageAvatarStageWrap');
@@ -1016,9 +1145,9 @@
     const show2d = !vrmActive && mainC && mainC.offsetParent !== null;
     const showPip = pipC && pipC.offsetParent !== null;
     if (showVrm || show2d || showPip) {
-      sampleAudioAndBlink(now);
+      if (eff > 0) sampleAudioAndBlink(now);
       if (showVrm) {
-        renderVrmFrame(now);
+        renderVrmFrame(now, forceSingle);
       } else if (show2d && wrap) {
         const w = Math.max(120, Math.round(wrap.clientWidth || 290));
         const h = Math.max(120, Math.round(wrap.clientHeight || 460));
@@ -1030,8 +1159,19 @@
       }
       if (showPip) drawGhostTurtle(pipC.getContext('2d'), pipC.width, pipC.height, now, true);
     }
-    function centerAvatarInGutter(){const s=document.getElementById('pageAvatarStage'),w=document.querySelector('.wrap');if(!s||!w)return;const isL=s.classList.contains('dock-left'),isR=s.classList.contains('dock-right');if((!isL&&!isR)||window.innerWidth<1360){s.style.removeProperty('left');s.style.removeProperty('right');return;}const r=w.getBoundingClientRect();const g=isL?Math.max(0,r.left):Math.max(0,window.innerWidth-r.right);const off=Math.max(12,Math.round((g-s.offsetWidth)/2));if(isL){s.style.setProperty('left',off+'px','important');s.style.setProperty('right','auto','important');}else{s.style.setProperty('right',off+'px','important');s.style.setProperty('left','auto','important');}} window.addEventListener('resize',centerAvatarInGutter); setTimeout(centerAvatarInGutter,60);
-requestAnimationFrame(renderLoop);
+    const nextEff = getEffectiveFps();
+    if (nextEff <= 0 && !vrmNeedsRender) {
+      return; // Sleep immediately after woken single frame
+    }
+    if (vrmNeedsRender) {
+      renderRafId = requestAnimationFrame(renderLoop);
+    } else {
+      const wait = Math.max(12, Math.floor(1000 / nextEff) - 4);
+      renderTimerId = setTimeout(() => {
+        renderTimerId = null;
+        renderRafId = requestAnimationFrame(renderLoop);
+      }, wait);
+    }
   }
 
   async function loadMemory() {
@@ -1145,6 +1285,7 @@ requestAnimationFrame(renderLoop);
   window.pageAvatarPet = function() {
     setMood('happy', 4000);
     setSnippet('Shell hums softly—ready to code!', '', 'happy');
+    scheduleVrmLoop(true);
   };
   window.pageAvatarOnReply = function(reply) {
     if (!reply) return;
@@ -1166,6 +1307,10 @@ requestAnimationFrame(renderLoop);
     updateVoiceBtn();
     applyLayout();
     window.addEventListener('resize', applyLayout);
+    window.addEventListener('resize', centerAvatarInGutter);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopRenderLoop(); else scheduleVrmLoop(true);
+    });
     fetch('/v1/audio/status').then(r => r.ok ? r.json() : null).then(d => {
       if (!d) return;
       if (!localStorage.getItem(VOICE_KEY) && (d.audio_mode === 'offline' || d.audio_mode === 'api')) {
@@ -1176,8 +1321,8 @@ requestAnimationFrame(renderLoop);
         setSnippet('Offline audio awaiting audio_bin/ binaries (0.00 GB VRAM).', '', 'neutral');
       }
     }).catch(() => {});
-    function centerAvatarInGutter(){const s=document.getElementById('pageAvatarStage'),w=document.querySelector('.wrap');if(!s||!w)return;const isL=s.classList.contains('dock-left'),isR=s.classList.contains('dock-right');if((!isL&&!isR)||window.innerWidth<1360){s.style.removeProperty('left');s.style.removeProperty('right');return;}const r=w.getBoundingClientRect();const g=isL?Math.max(0,r.left):Math.max(0,window.innerWidth-r.right);const off=Math.max(12,Math.round((g-s.offsetWidth)/2));if(isL){s.style.setProperty('left',off+'px','important');s.style.setProperty('right','auto','important');}else{s.style.setProperty('right',off+'px','important');s.style.setProperty('left','auto','important');}} window.addEventListener('resize',centerAvatarInGutter); setTimeout(centerAvatarInGutter,60);
-requestAnimationFrame(renderLoop);
+    centerAvatarInGutter();
+    scheduleVrmLoop(true);
     initVrmAvatar();
   }
 
