@@ -12,6 +12,7 @@
         <div class="pa-head pa-glass">
           <div id="pageAvatarMoodBadge" class="pa-mood-badge">neutral</div>
           <div class="pa-dock-btns">
+            <button type="button" id="pageAvatarFpsBtn" title="Cycle 3D VRM Render FPS Cap" onclick="pageAvatarCycleFps()">30 FPS</button>
             <button type="button" id="pageAvatarDockLeftBtn" title="Dock Left Gutter" onclick="pageAvatarSetDock('left')">&#x25E7;</button>
             <button type="button" id="pageAvatarDockRightBtn" title="Dock Right Gutter" onclick="pageAvatarSetDock('right')">&#x25E8;</button>
             <button type="button" id="pageAvatarDockCoderBtn" title="Snap Above Coder" onclick="pageAvatarSetDock('coder')">&#x1F4CC;</button>
@@ -68,6 +69,16 @@
   const MIN_KEY = 'page_avatar_minimized';
 
   let dockMode = 'right';
+  const fpsSteps = [24, 15, 10, 0, 60];
+  let vrmTargetFps = parseInt(localStorage.getItem('pa_vrm_fps') || '30', 10) || 30;
+  window.pageAvatarCycleFps = function() {
+    const idx = fpsSteps.indexOf(vrmTargetFps);
+    vrmTargetFps = fpsSteps[(idx + 1) % fpsSteps.length];
+    localStorage.setItem('pa_vrm_fps', String(vrmTargetFps));
+    const b = el('pageAvatarFpsBtn'); if (b) b.textContent = vrmTargetFps + ' FPS';
+  };
+  setTimeout(() => { const b = el('pageAvatarFpsBtn'); if (b) b.textContent = vrmTargetFps + ' FPS'; }, 0);
+
   let screenStream = null, screenVideo = null;
   window.pageAvatarToggleScreenWatch = async function() {
     const btn = el('pageAvatarWatchBtn');
@@ -819,10 +830,10 @@
       vrmRenderer = new THREE.WebGLRenderer({
         canvas: vrmCanvas,
         alpha: true,
-        antialias: true,
+        antialias: false,
         powerPreference: 'low-power'
       });
-      vrmRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      vrmRenderer.setPixelRatio(1);
       if ('outputColorSpace' in vrmRenderer && THREE.SRGBColorSpace) {
         vrmRenderer.outputColorSpace = THREE.SRGBColorSpace;
       }
