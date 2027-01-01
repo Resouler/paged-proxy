@@ -1778,7 +1778,7 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 		if kwargs == nil { kwargs = make(map[string]interface{}) }
 		kwargs["thinking_budget"] = 0
 		generic["chat_template_kwargs"] = kwargs
-		if b, mErr := json.Marshal(generic); mErr == nil { bodyBytes = b }
+		bodyBytes = coalesceLeadingSystemMessages(generic)
 		w.Header().Set("X-Voice-Tier", "tier2-direct")
 	}
 
@@ -2539,4 +2539,32 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func coalesceLeadingSystemMessages(generic map[string]interface{}) []byte {
+	msgs, ok := generic["messages"].([]interface{})
+	if !ok || len(msgs) == 0 {
+		b, _ := json.Marshal(generic)
+		return b
+	}
+	var sysParts []string
+	var rest []interface{}
+	for i, raw := range msgs {
+		m, ok := raw.(map[string]interface{})
+		if ok && strings.EqualFold(fmt.Sprint(m["role"]), "system") {
+			if txt := strings.TrimSpace(extractText(m["content"])); txt != "" {
+				sysParts = append(sysParts, txt)
+			}
+		} else {
+			rest = append(rest, raw)
+		}
+	}
+	if len(sysParts) > 0 {
+		merged := make([]interface{}, 0, 1+len(rest))
+		merged = append(merged, map[string]interface{}{"role": "system", "content": strings.Join(sysParts, "\n\n")})
+		merged = append(merged, rest...)
+		generic["messages"] = merged
+	}
+	b, _ := json.Marshal(generic)
+	return b
 }
