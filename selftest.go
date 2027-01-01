@@ -1151,9 +1151,9 @@ func runBuiltInSelfTest() error {
 		{"30_skill_playbook_distillation_and_curator", func() error {
 			skDir := filepath.Join(tmpDir, "skill_ws")
 			_ = os.MkdirAll(skDir, 0755)
-			ms := NewMemoryStore(filepath.Join(tmpDir, "mem_sk.json"))
-			sk := ms.DistillSkillPlaybook(skDir, "Fix handler race", []string{"map_symbols", "patch_file", "verify_edit PASS"}, "handlers.go")
-			if sk.ID == "" || len(ms.SearchSkills(skDir, "handler race", 2)) == 0 { return fmt.Errorf("skill distill/recall failed") }
+			ms := NewMemoryStore(filepath.Join(tmpDir, "mem_sk_dir"), nil)
+			sk, dErr := ms.DistillSkillPlaybook(skDir, "Fix handler race", []string{"handlers.go", "race"}, []string{"map_symbols", "patch_file", "verify_edit PASS"})
+			if dErr != nil || sk.Name == "" || len(ms.RecallSkills(skDir, "handler race", 2, 1200)) == 0 { return fmt.Errorf("skill distill/recall failed") }
 			return nil
 		}},
 	}
