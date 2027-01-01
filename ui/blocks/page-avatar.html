@@ -50,7 +50,8 @@
 
         <div class="pa-controls pa-glass">
           <button type="button" id="pageAvatarPTTBtn" class="pa-ptt-btn" title="Hold to Talk (mic -> Whisper -> Ask Page -> Piper)">🎙️ Hold to Talk</button>
-          <button type="button" id="pageAvatarVoiceBtn" onclick="pageAvatarCycleVoiceMode()" title="Cycle Voice Output Mode">Offline CPU</button>
+          <button type="button" id="pageAvatarWatchBtn" onclick="pageAvatarToggleScreenWatch()" title="Share live screen frame (896px, 0GB VRAM)">Watch Screen</button>
+        <button type="button" id="pageAvatarVoiceBtn" onclick="pageAvatarCycleVoiceMode()" title="Cycle Voice Output Mode">Offline CPU</button>
           <button type="button" id="pageAvatarMemBtn" onclick="pageAvatarToggleMemory()" title="Open Workshop Memory Drawer">🧠 Memory</button>
         </div>
       </div>
@@ -75,6 +76,35 @@
   const MIN_KEY = 'page_avatar_minimized';
 
   let dockMode = 'right';
+  let screenStream = null, screenVideo = null;
+  window.pageAvatarToggleScreenWatch = async function() {
+    const btn = el('pageAvatarWatchBtn');
+    if (screenStream) {
+      screenStream.getTracks().forEach(t => t.stop());
+      screenStream = null; screenVideo = null;
+      if (btn) { btn.textContent = 'Watch Screen'; btn.style.borderColor = ''; }
+      setSnippet('Screen watch stopped.', '', 'neutral');
+      return;
+    }
+    try {
+      screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      screenVideo = document.createElement('video');
+      screenVideo.srcObject = screenStream; screenVideo.muted = true; await screenVideo.play();
+      screenStream.getVideoTracks()[0].onended = () => { if (screenStream) window.pageAvatarToggleScreenWatch(); };
+      if (btn) { btn.textContent = 'Watching'; btn.style.borderColor = '#2ecc8f'; }
+      setSnippet('Watching screen (896px, 0GB VRAM).', '', 'happy');
+    } catch (e) { setSnippet('Screen share cancelled.', '', 'neutral'); }
+  };
+  function captureWatchedFrame896() {
+    if (!screenVideo || !screenVideo.videoWidth) return null;
+    let w = screenVideo.videoWidth, h = screenVideo.videoHeight;
+    const maxD = 896;
+    if (w > maxD || h > maxD) { const s = maxD / Math.max(w, h); w = Math.round(w * s); h = Math.round(h * s); }
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    cv.getContext('2d').drawImage(screenVideo, 0, 0, w, h);
+    return cv.toDataURL('image/jpeg', 0.85);
+  }
+
   let voiceMode = 'offline'; // 'offline' | 'api' | 'mute'
   let minimized = false;
   let mobileExpanded = false;
@@ -466,16 +496,24 @@
       if (pttHistory.length > 8) pttHistory = pttHistory.slice(-8);
 
       const model = (el('coderModelInput') && el('coderModelInput').value) || 'bonsai';
+      const _snapUrl = captureWatchedFrame896();
+      const _sendHist = pttHistory.map((m, idx) => {
+        if (_snapUrl && idx === pttHistory.length - 1 && m.role === 'user' && typeof m.content === 'string') {
+          return { role: 'user', content: [{ type: 'text', text: m.content }, { type: 'image_url', image_url: { url: _snapUrl } }] };
+        }
+        return m;
+      });
       const ir = await fetch('/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model,
           stream: false,
-          reasoning_effort: 'low',
+          voice_mode: true,
+          reasoning_effort: 'none',
           messages: [
             { role: 'system', content: 'You are Page, a witty, friendly ghost-turtle AI workshop companion living inside paged_proxy on an 8GB GPU. Always begin your reply with [happy], [thinking], or [alert]. Keep spoken replies concise (1-3 short sentences), natural, and conversational without markdown code blocks.' },
-            ...pttHistory
+            ..._sendHist
           ]
         })
       });
