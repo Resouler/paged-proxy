@@ -1131,7 +1131,7 @@ func runBuiltInSelfTest() error {
 			bigDump := "L1: " + strings.Repeat("const filler = 12345;\n", 180)
 			msgs := []map[string]interface{}{{"role": "system", "content": ring0}, {"role": "user", "content": "Task: Fix parser"}, {"role": "tool", "content": bigDump}, {"role": "assistant", "content": "Next."}}
 			compacted := compactCoderMessagesSAC(msgs, card, 6400)
-			if !strings.Contains(extractText(compacted[1]["content"]), "[SAC STATE CARD]") { return fmt.Errorf("missing SAC STATE CARD") }
+			if !strings.Contains(extractText(compacted[0]["content"]), "[SAC STATE CARD]") { return fmt.Errorf("missing SAC STATE CARD") }
 			return nil
 		}},
 		{"29_v32_tier0_voice_fastpath", func() error {
