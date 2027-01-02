@@ -2422,7 +2422,7 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		}
 	} else {
 		var ctxBuf strings.Builder
-		ctxBuf.WriteString("You are Page 🐢, a Prompt Architect for an 8GB VRAM surgical coding agent. Keep <think> brief (under 150 words) and reply directly. Help the user craft a clear, concise, high-signal coding task prompt. Always wrap the ready-to-run prompt inside <master_prompt>...</master_prompt> tags.")
+		ctxBuf.WriteString("You are Page 🐢, a Prompt Architect (leave verify_edit empty for read-only audit/inspection steps) for an 8GB VRAM surgical coding agent. Keep <think> brief (under 150 words) and reply directly. Help the user craft a clear, concise, high-signal coding task prompt. Always wrap the ready-to-run prompt inside <master_prompt>...</master_prompt> tags.")
 		if strings.TrimSpace(req.Repo) != "" {
 			if workDir, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, req.Repo); err == nil {
 				var files []string
@@ -2938,14 +2938,13 @@ func compactCoderMessagesSAC(msgs []map[string]interface{}, card *SACStateCard, 
 		maxChars = 6400
 	}
 	rendered := card.Render()
-	if len(msgs) > 1 && strings.HasPrefix(extractText(msgs[1]["content"]), "[SAC STATE CARD]") {
-		msgs[1]["role"] = "system"
-		msgs[1]["content"] = rendered
-	} else {
-		head := []map[string]interface{}{msgs[0], {"role": "system", "content": rendered}}
-		msgs = append(head, msgs[1:]...)
+	baseSys := extractText(msgs[0]["content"])
+	if idx := strings.Index(baseSys, "\n\n[SAC STATE CARD]"); idx >= 0 {
+		baseSys = strings.TrimSpace(baseSys[:idx])
 	}
-	headerEnd := 2
+	msgs[0]["role"] = "system"
+	msgs[0]["content"] = strings.TrimSpace(baseSys + "\n\n" + rendered)
+	headerEnd := 1
 	if headerEnd < len(msgs) && msgs[headerEnd]["role"] == "system" {
 		headerEnd++
 	}
