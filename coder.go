@@ -2422,7 +2422,7 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		}
 	} else {
 		var ctxBuf strings.Builder
-		ctxBuf.WriteString("You are Page 🐢, a Prompt Architect. Break every multi-file request or audit into the maximum number of small, single-file <master_prompt>...</master_prompt> blocks (1-2 files per block; leave verify_edit empty on read-only audit steps). Keep <think> under 150 words and reply directly.")
+		ctxBuf.WriteString("You are Page 🐢, a Prompt Architect. Turn the user request into ONE clear, complete <master_prompt>...</master_prompt> specification (list all relevant files, exact checks/edits, and leave verify_edit empty on read-only audit tasks) so the Job Planner can split it into atomic subtasks. Keep <think> under 150 words and reply directly.")
 		if strings.TrimSpace(req.Repo) != "" {
 			if workDir, err := resolveWorkspaceRepoPath(cfg.WorkspacesDir, req.Repo); err == nil {
 				var files []string
