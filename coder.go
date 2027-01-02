@@ -397,11 +397,11 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 	fileListHint := ""
 	if len(rootFiles) > 0 {
 		fileListHint = "\nTop-level files: " + strings.Join(rootFiles, ", ")
-	}	
+	}
 
 	workerToolList := `You have ONLY 7 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
-2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
+2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 260 lines at once.
 3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
 4. patch_file(path, old_text, new_text) — replace a block in a file with 3-tier fuzzy matching (do NOT include L<num>: prefixes).
 5. map_symbols(path) — list compact func/type/method symbol skeletons with line ranges.
@@ -410,7 +410,7 @@ func (s *ProxyServer) handleCoderRun(w http.ResponseWriter, r *http.Request) {
 	if cfg.AgentMode.CoderEnableRunCmd {
 		workerToolList = `You have ONLY 9 tools:
 1. scan_file(path, query) — search any file across pages with exact line numbers.
-2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 160 lines at once.
+2. read_lines(path, start_line, end_line) — read exact numbered lines (L1: ...). Never request more than 260 lines at once.
 3. replace_lines(path, start_line, end_line, new_text) — replace 1-indexed inclusive line range [start_line..end_line] (preferred when line numbers are known).
 4. patch_file(path, old_text, new_text) — replace a block in a file with 3-tier fuzzy matching (do NOT include L<num>: prefixes).
 5. map_symbols(path) — list compact func/type/method symbol skeletons with line ranges.
@@ -705,7 +705,7 @@ Behavioral Rules:
 			taskPrompt.WriteString("\n")
 		}
 		fmt.Fprintf(&taskPrompt, "Instructions: %s\n", job.Instructions)
-		if len(job.MustContain) > 0 {
+		if job.RequireEdit && job.Mode != "read" && len(job.MustContain) > 0 {
 			fmt.Fprintf(&taskPrompt, "Required substrings after edit: %s\n", strings.Join(job.MustContain, ", "))
 		}
 		if len(completedLedger) > 0 {
@@ -726,7 +726,7 @@ Behavioral Rules:
 		}
 		if s.memory != nil {
 			lessonQuery := job.Title + " " + job.TargetFile + " " + job.Instructions
-			if recalled := s.memory.RecallLessons(workDir, lessonQuery, 3, 600); len(recalled) > 0 {
+			if recalled := s.memory.RecallLessons(workDir, lessonQuery, 2, 400); len(recalled) > 0 {
 				fmt.Fprintf(&taskPrompt, "\nRelevant workspace lessons:\n- %s\n", strings.Join(recalled, "\n- "))
 			}
 		}
@@ -747,6 +747,7 @@ Behavioral Rules:
 		editedThisAttempt := false
 		lastForkNote := ""
 		var jobReceipts []coderToolReceipt
+		jobCtx := withCoderTaskMode(ctx, job.Mode)
 
 		for step := 1; step <= perAttemptSteps; step++ {
 			if ctx.Err() != nil {
@@ -1005,7 +1006,7 @@ Behavioral Rules:
 				if tc.Name == "patch_file" || tc.Name == "replace_lines" {
 					preSnap = snapshotTargetBeforeEdit(workDir, rawArgs)
 				}
-				output, diffPreview, imageDataURL, ok := s.execCoderToolWithMedia(ctx, workDir, tc.Name, rawArgs)
+				output, diffPreview, imageDataURL, ok := s.execCoderToolWithMedia(jobCtx, workDir, tc.Name, rawArgs)
 				if (tc.Name == "patch_file" || tc.Name == "replace_lines") && hasVerifyEditError(output) {
 					_ = restorePreEditSnapshot(preSnap)
 					if len(toolCalls) == 1 && len(messages) > 0 && messages[len(messages)-1]["role"] == "assistant" {
@@ -1154,13 +1155,264 @@ func cloneJobTask(j JobTask) JobTask {
 	return cp
 }
 
-var promptTargetFileRe = regexp.MustCompile(`(?i)\b([A-Za-z0-9_./\\-]+\.(?:html|go|js|py))\b`)
+type coderTaskModeCtxKey struct{}
 
-func detectTargetFileFromPrompt(prompt string) string {
-	if m := promptTargetFileRe.FindStringSubmatch(prompt); len(m) == 2 {
-		return filepath.ToSlash(strings.TrimSpace(m[1]))
+func withCoderTaskMode(ctx context.Context, mode string) context.Context {
+	return context.WithValue(ctx, coderTaskModeCtxKey{}, strings.ToLower(strings.TrimSpace(mode)))
+}
+
+func coderTaskModeFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if mode, ok := ctx.Value(coderTaskModeCtxKey{}).(string); ok {
+		return mode
 	}
 	return ""
+}
+
+var promptTargetFilesRe = regexp.MustCompile(`(?i)(?:^|[\s` + "`" + `"'(,;:])([A-Za-z0-9_./\\-]+\.(?:html|go|js|css|json|md|py|ts|tsx|jsx|yaml|yml|toml|sh|ps1|bat))\b`)
+
+func detectTargetFilesFromPrompt(prompt string) []string {
+	matches := promptTargetFilesRe.FindAllStringSubmatchIndex(prompt, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, idx := range matches {
+		if len(idx) < 4 || idx[2] < 0 || idx[3] < 0 {
+			continue
+		}
+		if idx[2] >= 3 && prompt[idx[2]-3:idx[2]] == "://" {
+			continue
+		}
+		cand := filepath.ToSlash(strings.TrimSpace(prompt[idx[2]:idx[3]]))
+		cand = strings.TrimPrefix(cand, "./")
+		if cand == "" || strings.HasPrefix(cand, "//") || strings.Contains(cand, "://") {
+			continue
+		}
+		key := strings.ToLower(cand)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+func detectTargetFileFromPrompt(prompt string) string {
+	files := detectTargetFilesFromPrompt(prompt)
+	if len(files) > 0 {
+		return files[0]
+	}
+	return ""
+}
+
+func buildFallbackCoderJobs(prompt string, maxAttempts int) []JobTask {
+	lp := strings.ToLower(prompt)
+	isReadOnly := strings.Contains(lp, "read-only") || strings.Contains(lp, "read only") || strings.Contains(lp, "audit")
+	mode := "edit"
+	reqEdit := true
+	if isReadOnly {
+		mode = "read"
+		reqEdit = false
+	}
+
+	files := detectTargetFilesFromPrompt(prompt)
+	if len(files) <= 1 {
+		targetFile := ""
+		if len(files) == 1 {
+			targetFile = files[0]
+		}
+		return []JobTask{{
+			ID:           "job-1",
+			Title:        truncateRunes(prompt, 48),
+			TargetFile:   targetFile,
+			Instructions: prompt,
+			Mode:         mode,
+			RequireEdit:  reqEdit,
+			MaxAttempts:  maxAttempts,
+			Status:       "queued",
+		}}
+	}
+
+	const batchSize = 4
+	var batches [][]string
+	for i := 0; i < len(files); i += batchSize {
+		end := i + batchSize
+		if end > len(files) {
+			end = len(files)
+		}
+		batches = append(batches, files[i:end])
+	}
+	// Merge a trailing 1-file remainder so batches stay cleanly at 4-5 files.
+	if len(batches) >= 2 && len(batches[len(batches)-1]) == 1 {
+		batches[len(batches)-2] = append(batches[len(batches)-2], batches[len(batches)-1]...)
+		batches = batches[:len(batches)-1]
+	}
+	if len(batches) > 20 {
+		batches = batches[:20]
+	}
+
+	jobs := make([]JobTask, 0, len(batches))
+	for i, batch := range batches {
+		bases := make([]string, len(batch))
+		for j, f := range batch {
+			bases[j] = filepath.Base(f)
+		}
+		title := fmt.Sprintf("Batch %d/%d (%d files: %s)", i+1, len(batches), len(batch), truncateRunes(strings.Join(bases, ", "), 38))
+		instr := fmt.Sprintf("Focus ONLY on this batch (%d of %d) of target files:\n- %s\n\nOriginal request:\n%s", i+1, len(batches), strings.Join(batch, "\n- "), prompt)
+		jobs = append(jobs, JobTask{
+			ID:           fmt.Sprintf("job-%d", i+1),
+			Title:        title,
+			TargetFile:   batch[0],
+			Instructions: instr,
+			Mode:         mode,
+			RequireEdit:  reqEdit,
+			MaxAttempts:  maxAttempts,
+			Status:       "queued",
+		})
+	}
+	return jobs
+}
+
+var (
+	psHeadNumRe         = regexp.MustCompile(`(?i)\|\s*head\s+(?:-n\s*|-)?(\d+)\b`)
+	psHeadBareRe        = regexp.MustCompile(`(?i)\|\s*head(\s*(?:$|[;|]))`)
+	psTailNumRe         = regexp.MustCompile(`(?i)\|\s*tail\s+(?:-n\s*|-)?(\d+)\b`)
+	psTailBareRe        = regexp.MustCompile(`(?i)\|\s*tail(\s*(?:$|[;|]))`)
+	psWcLinesRe         = regexp.MustCompile(`(?i)\|\s*wc\s+-l\b`)
+	readOnlyWriteCmdRe  = regexp.MustCompile(`(?i)\b(?:Out-File|Set-Content|Add-Content|Clear-Content|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Tee-Object|Export-Csv|Export-Clixml|tee|truncate)\b|\bsed\s+-i\b|\b(?:rm|mv|touch)\s+`)
+	readOnlySafeRedirRe = regexp.MustCompile(`(?:->|=>|>=|[12*]>&[12])`)
+)
+
+func stripQuotedSegments(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					sb.WriteByte(' ')
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			sb.WriteByte(' ')
+			continue
+		}
+		if inDouble {
+			if (ch == '`' || ch == '\\') && i+1 < len(s) {
+				sb.WriteByte(' ')
+				i++
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			sb.WriteByte(' ')
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			sb.WriteByte(' ')
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			sb.WriteByte(' ')
+			continue
+		}
+		sb.WriteByte(ch)
+	}
+	return sb.String()
+}
+
+func replaceUnquotedAndAnd(cmdStr string) string {
+	var sb strings.Builder
+	sb.Grow(len(cmdStr) + 8)
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(cmdStr); i++ {
+		ch := cmdStr[i]
+		if inSingle {
+			sb.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(cmdStr) && cmdStr[i+1] == '\'' {
+					sb.WriteByte(cmdStr[i+1])
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			sb.WriteByte(ch)
+			if (ch == '`' || ch == '\\') && i+1 < len(cmdStr) {
+				sb.WriteByte(cmdStr[i+1])
+				i++
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			sb.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			sb.WriteByte(ch)
+			continue
+		}
+		if ch == '&' && i+1 < len(cmdStr) && cmdStr[i+1] == '&' {
+			trimmed := strings.TrimRight(sb.String(), " \t")
+			sb.Reset()
+			sb.WriteString(trimmed)
+			sb.WriteString("; ")
+			i++
+			for i+1 < len(cmdStr) && (cmdStr[i+1] == ' ' || cmdStr[i+1] == '\t') {
+				i++
+			}
+			continue
+		}
+		sb.WriteByte(ch)
+	}
+	return sb.String()
+}
+
+func normalizePowerShellCmd(cmdStr string) string {
+	norm := replaceUnquotedAndAnd(cmdStr)
+	norm = psHeadNumRe.ReplaceAllString(norm, `| Select-Object -First $1`)
+	norm = psHeadBareRe.ReplaceAllString(norm, `| Select-Object -First 10$1`)
+	norm = psTailNumRe.ReplaceAllString(norm, `| Select-Object -Last $1`)
+	norm = psTailBareRe.ReplaceAllString(norm, `| Select-Object -Last 10$1`)
+	norm = psWcLinesRe.ReplaceAllString(norm, `| Measure-Object -Line`)
+	return norm
+}
+
+func detectReadOnlyCmdViolation(cmdStr string) (string, bool) {
+	unquoted := stripQuotedSegments(cmdStr)
+	if m := readOnlyWriteCmdRe.FindString(unquoted); m != "" {
+		return strings.TrimSpace(m), true
+	}
+	cleaned := readOnlySafeRedirRe.ReplaceAllString(unquoted, " ")
+	if strings.Contains(cleaned, ">>") {
+		return ">>", true
+	}
+	if strings.Contains(cleaned, ">") {
+		return ">", true
+	}
+	return "", false
 }
 
 var structuralLineRe = regexp.MustCompile(`(?i)(<div\s+id=|<button|function\s+|func\s+)`)
@@ -1202,20 +1454,12 @@ func scanStructuralLines(workDir, targetFile string) string {
 
 func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, model, workDir, prompt, fileListHint string, enablePlanner bool, plannerStyle string, maxAttempts int, plannerMaxTokens int, repPenalty, presPenalty float64) ([]JobTask, string) {
 	targetFile := detectTargetFileFromPrompt(prompt)
-	fallback := []JobTask{{
-		ID:           "job-1",
-		Title:        truncateRunes(prompt, 48),
-		TargetFile:   targetFile,
-		Instructions: prompt,
-		Mode:         "edit",
-		RequireEdit:  true,
-		MaxAttempts:  maxAttempts,
-		Status:       "queued",
-	}}
+	fallback := buildFallbackCoderJobs(prompt, maxAttempts)
 	if !enablePlanner {
 		return fallback, "planner disabled"
 	}
-		timeout := client.Timeout
+	timeout := 600 * time.Second
+	plannerClient := &http.Client{Transport: client.Transport, Timeout: timeout}
 	if timeout <= 0 {
 		timeout = 180 * time.Second
 	}
@@ -1245,7 +1489,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	resp, err := client.Do(req)
+	resp, err := plannerClient.Do(req)
 	if err != nil {
 		return fallback, fmt.Sprintf("fallback: planner request failed (%v)", err)
 	}
@@ -1288,7 +1532,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 		return fallback, fmt.Sprintf("fallback: planner output missing JSON array (%s)", truncateRunes(trimmed, 80))
 	}
 	var rawItems []struct {
-		ID           string          `json:"id"`
+		ID           json.RawMessage `json:"id"`
 		Title        string          `json:"title"`
 		TargetFile   string          `json:"target_file"`
 		LineHint     string          `json:"line_hint"`
@@ -1329,7 +1573,7 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 			}
 		}
 		jobs = append(jobs, JobTask{
-			ID:           it.ID,
+			ID:           strings.Trim(strings.TrimSpace(string(it.ID)), "\""),
 			Title:        it.Title,
 			TargetFile:   it.TargetFile,
 			LineHint:     it.LineHint,
@@ -1339,8 +1583,8 @@ func planCoderJobs(ctx context.Context, client *http.Client, upstream, apiKey, m
 			RequireEdit:  reqEdit,
 		})
 	}
-	if len(jobs) > 5 {
-		jobs = jobs[:5]
+	if len(jobs) > 20 {
+		jobs = jobs[:20]
 	}
 	for i := range jobs {
 		if strings.TrimSpace(jobs[i].ID) == "" {
@@ -1420,14 +1664,14 @@ func verifyJobTask(workDir string, task JobTask, beforeHash string) string {
 
 	rawBytes, err := os.ReadFile(full)
 	if err != nil {
-		if task.RequireEdit || len(task.MustContain) > 0 {
+		if task.RequireEdit && task.Mode != "read" {
 			return fmt.Sprintf("cannot read %s: %v", task.TargetFile, err)
 		}
 		return ""
 	}
 	text := string(rawBytes)
 	for _, tok := range task.MustContain {
-		if tok != "" && !strings.Contains(text, tok) {
+		if task.RequireEdit && task.Mode != "read" && tok != "" && !strings.Contains(text, tok) {
 			return fmt.Sprintf("missing required token %q in %s", tok, task.TargetFile)
 		}
 	}
@@ -1498,78 +1742,78 @@ func (s *ProxyServer) execCoderToolWithMedia(ctx context.Context, workDir, name,
 			args[pk] = pv
 		}
 	}
-getStr := func(keys ...string) string {
-for _, k := range keys {
-if v, ok := args[k]; ok && v != nil {
-return strings.TrimSpace(fmt.Sprintf("%v", v))
-}
-}
-return ""
-}
-getRawStr := func(keys ...string) string {
-for _, k := range keys {
-if v, ok := args[k]; ok && v != nil {
-return fmt.Sprintf("%v", v)
-}
-}
-return ""
-}
-getInt := func(def int, keys ...string) int {
-for _, k := range keys {
-if v, ok := args[k]; ok && v != nil {
-switch n := v.(type) {
-case float64:
-return int(n)
-case string:
-if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
-return parsed
-}
-}
-}
-}
-return def
-}
-hasInt := func(keys ...string) (int, bool) {
-for _, k := range keys {
-if v, ok := args[k]; ok && v != nil {
-switch n := v.(type) {
-case float64:
-return int(n), true
-case string:
-if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
-return parsed, true
-}
-}
-}
-}
-return 0, false
-}
-resolveSafe := func(rel string) (string, error) {
-rel = strings.TrimSpace(rel)
-if rel == "" {
-return "", fmt.Errorf("empty path")
-}
-full := rel
-if !filepath.IsAbs(full) {
-full = filepath.Join(workDir, rel)
-}
-cleanWD := filepath.Clean(workDir)
-full = filepath.Clean(full)
-lowWD := strings.ToLower(cleanWD)
-lowFull := strings.ToLower(full)
-if lowFull != lowWD && !strings.HasPrefix(lowFull, lowWD+string(filepath.Separator)) {
-return "", fmt.Errorf("path escapes workspace: %s", rel)
-}
-return full, nil
-}
-switch name {
-case "scan_file":
-p := getStr("path", "file_path", "filePath")
-q := getStr("query", "pattern")
-full, err := resolveSafe(p)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
+	getStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k]; ok && v != nil {
+				return strings.TrimSpace(fmt.Sprintf("%v", v))
+			}
+		}
+		return ""
+	}
+	getRawStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k]; ok && v != nil {
+				return fmt.Sprintf("%v", v)
+			}
+		}
+		return ""
+	}
+	getInt := func(def int, keys ...string) int {
+		for _, k := range keys {
+			if v, ok := args[k]; ok && v != nil {
+				switch n := v.(type) {
+				case float64:
+					return int(n)
+				case string:
+					if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+						return parsed
+					}
+				}
+			}
+		}
+		return def
+	}
+	hasInt := func(keys ...string) (int, bool) {
+		for _, k := range keys {
+			if v, ok := args[k]; ok && v != nil {
+				switch n := v.(type) {
+				case float64:
+					return int(n), true
+				case string:
+					if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+						return parsed, true
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+	resolveSafe := func(rel string) (string, error) {
+		rel = strings.TrimSpace(rel)
+		if rel == "" {
+			return "", fmt.Errorf("empty path")
+		}
+		full := rel
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(workDir, rel)
+		}
+		cleanWD := filepath.Clean(workDir)
+		full = filepath.Clean(full)
+		lowWD := strings.ToLower(cleanWD)
+		lowFull := strings.ToLower(full)
+		if lowFull != lowWD && !strings.HasPrefix(lowFull, lowWD+string(filepath.Separator)) {
+			return "", fmt.Errorf("path escapes workspace: %s", rel)
+		}
+		return full, nil
+	}
+	switch name {
+	case "scan_file":
+		p := getStr("path", "file_path", "filePath")
+		q := getStr("query", "pattern")
+		full, err := resolveSafe(p)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
 		rawBytes, err := os.ReadFile(full)
 		if err != nil {
 			return "Error: " + err.Error(), "", "", false
@@ -1611,206 +1855,212 @@ return "Error: " + err.Error(), "", "", false
 			out += "\n... (truncated at 40 matches; narrow pattern)"
 		}
 		return out, "", "", true
-case "read_lines":
-p := getStr("path", "file_path", "filePath")
-start := getInt(1, "start_line", "offset", "start")
-end := start + 120
-if v, ok := hasInt("end_line", "end"); ok {
-end = v
-if end < start {
-if end <= 0 {
-end = start + 120
-} else {
-start, end = end, start
-}
-}
-} else if lim, ok := hasInt("limit"); ok && lim > 0 {
-end = start + lim - 1
-}
-if end-start > 160 {
-end = start + 160
-}
-full, err := resolveSafe(p)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-rawBytes, err := os.ReadFile(full)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
-total := len(lines)
-if start < 1 {
-start = 1
-}
-if start > total {
-return fmt.Sprintf("Error: start_line %d exceeds total lines (%d) in %s", start, total, p), "", "", false
-}
-if end > total {
-end = total
-}
-var sb strings.Builder
-for ln := start; ln <= end; ln++ {
-fmt.Fprintf(&sb, "L%d: %s\n", ln, lines[ln-1])
-}
-rem := total - end
-fmt.Fprintf(&sb, "[File stats: %s | Total: %d lines (%d bytes) | Showing L%d–L%d | Remaining: %d lines]",
-filepath.Base(full), total, len(rawBytes), start, end, rem)
-return sb.String(), "", "", true
-case "replace_lines":
-p := getStr("path", "file_path", "filePath")
-start := getInt(0, "start_line", "start")
-end := getInt(0, "end_line", "end")
-oldText := getRawStr("old_text", "oldString", "search")
-newText := getRawStr("new_text", "newString", "replace")
-full, err := resolveSafe(p)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-info, err := os.Stat(full)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-rawBytes, err := os.ReadFile(full)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-crlf := bytes.Contains(rawBytes, []byte("\r\n"))
-content := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
-lines := strings.Split(content, "\n")
-newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
-var oldNorm, updated, summaryMsg string
-if start < 1 || end < start || end > len(lines) {
-	if strings.TrimSpace(oldText) != "" {
-		oldNorm = strings.ReplaceAll(oldText, "\r\n", "\n")
-		var tier, matchErr string
-		updated, oldNorm, tier, matchErr = fuzzyReplaceBlock(content, oldNorm, newNorm)
-		if matchErr != "" {
-			return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines) and %s", start, end, p, len(lines), matchErr), "", "", false
+	case "read_lines":
+		p := getStr("path", "file_path", "filePath")
+		start := getInt(1, "start_line", "offset", "start")
+		end := start + 120
+		if v, ok := hasInt("end_line", "end"); ok {
+			end = v
+			if end < start {
+				if end <= 0 {
+					end = start + 120
+				} else {
+					start, end = end, start
+				}
+			}
+		} else if lim, ok := hasInt("limit"); ok && lim > 0 {
+			end = start + lim - 1
 		}
-		summaryMsg = fmt.Sprintf("Replaced block in %s via %s fallback.", p, tier)
-	} else {
-		return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines).", start, end, p, len(lines)), "", "", false
+		if end-start > 160 {
+			end = start + 160
+		}
+		full, err := resolveSafe(p)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		rawBytes, err := os.ReadFile(full)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
+		total := len(lines)
+		if start < 1 {
+			start = 1
+		}
+		if start > total {
+			return fmt.Sprintf("Error: start_line %d exceeds total lines (%d) in %s", start, total, p), "", "", false
+		}
+		if end > total {
+			end = total
+		}
+		var sb strings.Builder
+		for ln := start; ln <= end; ln++ {
+			fmt.Fprintf(&sb, "L%d: %s\n", ln, lines[ln-1])
+		}
+		rem := total - end
+		fmt.Fprintf(&sb, "[File stats: %s | Total: %d lines (%d bytes) | Showing L%d–L%d | Remaining: %d lines]",
+			filepath.Base(full), total, len(rawBytes), start, end, rem)
+		return sb.String(), "", "", true
+	case "replace_lines":
+		p := getStr("path", "file_path", "filePath")
+		start := getInt(0, "start_line", "start")
+		end := getInt(0, "end_line", "end")
+		oldText := getRawStr("old_text", "oldString", "search")
+		newText := getRawStr("new_text", "newString", "replace")
+		full, err := resolveSafe(p)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		rawBytes, err := os.ReadFile(full)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		crlf := bytes.Contains(rawBytes, []byte("\r\n"))
+		content := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
+		lines := strings.Split(content, "\n")
+		newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
+		var oldNorm, updated, summaryMsg string
+		if start < 1 || end < start || end > len(lines) {
+			if strings.TrimSpace(oldText) != "" {
+				oldNorm = strings.ReplaceAll(oldText, "\r\n", "\n")
+				var tier, matchErr string
+				updated, oldNorm, tier, matchErr = fuzzyReplaceBlock(content, oldNorm, newNorm)
+				if matchErr != "" {
+					return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines) and %s", start, end, p, len(lines), matchErr), "", "", false
+				}
+				summaryMsg = fmt.Sprintf("Replaced block in %s via %s fallback.", p, tier)
+			} else {
+				return fmt.Sprintf("Error: invalid line range %d..%d for %s (total %d lines).", start, end, p, len(lines)), "", "", false
+			}
+		} else {
+			oldNorm = strings.Join(lines[start-1:end], "\n")
+			var repl []string
+			if newNorm != "" {
+				repl = strings.Split(newNorm, "\n")
+			}
+			updatedLines := append(append([]string{}, lines[:start-1]...), repl...)
+			updatedLines = append(updatedLines, lines[end:]...)
+			updated = strings.Join(updatedLines, "\n")
+			summaryMsg = fmt.Sprintf("Replaced lines L%d–L%d in %s.", start, end, p)
+		}
+		if crlf {
+			updated = strings.ReplaceAll(updated, "\n", "\r\n")
+		}
+		s.pm.SnapshotFileForEdit(full)
+		if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		lintNote := verifyEditedFile(full, []byte(updated))
+		return summaryMsg + lintNote, buildMiniDiff(p, oldNorm, newNorm), "", true
+	case "patch_file":
+		p := getStr("path", "file_path", "filePath")
+		oldText := getRawStr("old_text", "oldString", "search")
+		newText := getRawStr("new_text", "newString", "replace")
+		full, err := resolveSafe(p)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		rawBytes, err := os.ReadFile(full)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		crlf := bytes.Contains(rawBytes, []byte("\r\n"))
+		content := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
+		oldNorm := strings.ReplaceAll(oldText, "\r\n", "\n")
+		newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
+		if strippedOld := stripCoderLinePrefixes(oldNorm); strippedOld != oldNorm && strippedOld != "" {
+			oldNorm = strippedOld
+			newNorm = stripCoderLinePrefixes(newNorm)
+		}
+		updated, matchedOld, tier, matchErr := fuzzyReplaceBlock(content, oldNorm, newNorm)
+		if matchErr != "" {
+			return fmt.Sprintf("Error: %s (%s). Call read_lines around the target lines and include 2–3 surrounding lines.", matchErr, p), "", "", false
+		}
+		if crlf {
+			updated = strings.ReplaceAll(updated, "\n", "\r\n")
+		}
+		s.pm.SnapshotFileForEdit(full)
+		if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		lintNote := verifyEditedFile(full, []byte(updated))
+		diff := buildMiniDiff(p, matchedOld, newNorm)
+		return fmt.Sprintf("Patched %s successfully (match: %s).", p, tier) + lintNote, diff, "", true
+	case "map_symbols":
+		p := getStr("path", "file_path", "filePath")
+		full, err := resolveSafe(p)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		rawBytes, err := os.ReadFile(full)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		out, err := mapFileSymbols(full, rawBytes)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		return out, "", "", true
+	case "who_calls_this":
+		sym := getStr("symbol", "name", "query")
+		out, err := findSymbolCallers(workDir, sym)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		return out, "", "", true
+	case "snap_ui":
+		tab := getStr("tab")
+		rawURL := getStr("url")
+		shotURL, dataURL, err := captureUIScreenshot(ctx, tab, rawURL)
+		if err != nil {
+			return "Error: " + err.Error(), "", "", false
+		}
+		msg := fmt.Sprintf("Captured UI screenshot of %s (%d KB data URL, max 896px). Inspect attached image.", shotURL, len(dataURL)/1024)
+		return msg, "", dataURL, true
+	case "batch_ops":
+		return s.execBatchOps(ctx, workDir, rawArgs)
+	case "run_cmd":
+		cmdStr := getStr("command", "cmd")
+		if cmdStr == "" {
+			return "Error: empty command", "", "", false
+		}
+		if coderTaskModeFromContext(ctx) == "read" {
+			if token, blocked := detectReadOnlyCmdViolation(cmdStr); blocked {
+				return fmt.Sprintf("Error: run_cmd blocked in read-only mode (task.Mode==\"read\"): disallowed write/redirect (%s).", token), "", "", false
+			}
+		}
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			normCmd := normalizePowerShellCmd(cmdStr)
+			cmd = exec.CommandContext(cctx, "powershell", "-NoProfile", "-Command", normCmd)
+		} else {
+			cmd = exec.CommandContext(cctx, "sh", "-c", cmdStr)
+		}
+		cmd.Dir = workDir
+		out, err := cmd.CombinedOutput()
+		res := strings.TrimSpace(string(out))
+		if len(res) > 4800 {
+			res = res[:2800] + "\n...[truncated]...\n" + res[len(res)-1600:]
+		}
+		if err != nil {
+			return fmt.Sprintf("Exit error (%v):\n%s", err, res), "", "", false
+		}
+		if res == "" {
+			res = "(ok, no output)"
+		}
+		return res, "", "", true
 	}
-} else {
-	oldNorm = strings.Join(lines[start-1:end], "\n")
-	var repl []string
-	if newNorm != "" {
-		repl = strings.Split(newNorm, "\n")
-	}
-	updatedLines := append(append([]string{}, lines[:start-1]...), repl...)
-	updatedLines = append(updatedLines, lines[end:]...)
-	updated = strings.Join(updatedLines, "\n")
-	summaryMsg = fmt.Sprintf("Replaced lines L%d–L%d in %s.", start, end, p)
-}
-if crlf {
-updated = strings.ReplaceAll(updated, "\n", "\r\n")
-}
-s.pm.SnapshotFileForEdit(full)
-if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-lintNote := verifyEditedFile(full, []byte(updated))
-return summaryMsg + lintNote, buildMiniDiff(p, oldNorm, newNorm), "", true
-case "patch_file":
-p := getStr("path", "file_path", "filePath")
-oldText := getRawStr("old_text", "oldString", "search")
-newText := getRawStr("new_text", "newString", "replace")
-full, err := resolveSafe(p)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-info, err := os.Stat(full)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-rawBytes, err := os.ReadFile(full)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-crlf := bytes.Contains(rawBytes, []byte("\r\n"))
-content := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
-oldNorm := strings.ReplaceAll(oldText, "\r\n", "\n")
-newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
-if strippedOld := stripCoderLinePrefixes(oldNorm); strippedOld != oldNorm && strippedOld != "" {
-	oldNorm = strippedOld
-	newNorm = stripCoderLinePrefixes(newNorm)
-}
-updated, matchedOld, tier, matchErr := fuzzyReplaceBlock(content, oldNorm, newNorm)
-if matchErr != "" {
-	return fmt.Sprintf("Error: %s (%s). Call read_lines around the target lines and include 2–3 surrounding lines.", matchErr, p), "", "", false
-}
-if crlf {
-updated = strings.ReplaceAll(updated, "\n", "\r\n")
-}
-s.pm.SnapshotFileForEdit(full)
-if err := os.WriteFile(full, []byte(updated), info.Mode().Perm()); err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-lintNote := verifyEditedFile(full, []byte(updated))
-diff := buildMiniDiff(p, matchedOld, newNorm)
-return fmt.Sprintf("Patched %s successfully (match: %s).", p, tier) + lintNote, diff, "", true
-case "map_symbols":
-p := getStr("path", "file_path", "filePath")
-full, err := resolveSafe(p)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-rawBytes, err := os.ReadFile(full)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-out, err := mapFileSymbols(full, rawBytes)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-return out, "", "", true
-case "who_calls_this":
-sym := getStr("symbol", "name", "query")
-out, err := findSymbolCallers(workDir, sym)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-return out, "", "", true
-case "snap_ui":
-tab := getStr("tab")
-rawURL := getStr("url")
-shotURL, dataURL, err := captureUIScreenshot(ctx, tab, rawURL)
-if err != nil {
-return "Error: " + err.Error(), "", "", false
-}
-msg := fmt.Sprintf("Captured UI screenshot of %s (%d KB data URL, max 896px). Inspect attached image.", shotURL, len(dataURL)/1024)
-return msg, "", dataURL, true
-case "batch_ops":
-	return s.execBatchOps(ctx, workDir, rawArgs)
-case "run_cmd":
-cmdStr := getStr("command", "cmd")
-if cmdStr == "" {
-return "Error: empty command", "", "", false
-}
-cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-defer cancel()
-var cmd *exec.Cmd
-if runtime.GOOS == "windows" {
-cmd = exec.CommandContext(cctx, "powershell", "-NoProfile", "-Command", cmdStr)
-} else {
-cmd = exec.CommandContext(cctx, "sh", "-c", cmdStr)
-}
-cmd.Dir = workDir
-out, err := cmd.CombinedOutput()
-res := strings.TrimSpace(string(out))
-if len(res) > 3000 {
-res = res[:1500] + "\n...[truncated]...\n" + res[len(res)-1200:]
-}
-if err != nil {
-return fmt.Sprintf("Exit error (%v):\n%s", err, res), "", "", false
-}
-if res == "" {
-res = "(ok, no output)"
-}
-return res, "", "", true
-}
-return "Error: unknown tool " + name, "", "", false
+	return "Error: unknown tool " + name, "", "", false
 }
 
 func verifyEditedFile(full string, data []byte) string {
@@ -2197,119 +2447,120 @@ func captureUIScreenshot(ctx context.Context, tab, rawURL string) (string, strin
 	return targetURL, DownscaleDataURL(dataURL, 896), nil
 }
 func buildMiniDiff(path, oldText, newText string) string {
-var sb strings.Builder
-fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n", path, path)
-for _, ln := range strings.Split(oldText, "\n") {
-sb.WriteString("- " + ln + "\n")
-}
-for _, ln := range strings.Split(newText, "\n") {
-sb.WriteString("+ " + ln + "\n")
-}
-res := sb.String()
-if len(res) > 1600 {
-res = res[:1600] + "\n..."
-}
-return res
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n", path, path)
+	for _, ln := range strings.Split(oldText, "\n") {
+		sb.WriteString("- " + ln + "\n")
+	}
+	for _, ln := range strings.Split(newText, "\n") {
+		sb.WriteString("+ " + ln + "\n")
+	}
+	res := sb.String()
+	if len(res) > 1600 {
+		res = res[:1600] + "\n..."
+	}
+	return res
 }
 func summarizeCoderOutput(out string) string {
-lines := strings.Split(strings.TrimSpace(out), "\n")
-if len(lines) == 0 {
-return ""
-}
-last := lines[len(lines)-1]
-if strings.HasPrefix(last, "[File stats:") {
-return last
-}
-first := lines[0]
-if len(first) > 120 {
-first = first[:120] + "..."
-}
-return first
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	last := lines[len(lines)-1]
+	if strings.HasPrefix(last, "[File stats:") {
+		return last
+	}
+	first := lines[0]
+	if len(first) > 120 {
+		first = first[:120] + "..."
+	}
+	return first
 }
 func maxFloat(a, b float64) float64 {
-if a > b {
-return a
-}
-return b
-}
-var coderLinePrefixRe = regexp.MustCompile(`(?m)^L\d+:\s?`)
-var coderXMLParamRe = regexp.MustCompile(`(?s)<parameter=([A-Za-z0-9_]+)>(.*?)</parameter>`)
-func stripCoderLinePrefixes(s string) string {
-return coderLinePrefixRe.ReplaceAllString(s, "")
-}
-func stripThinkBlocks(s string) string {
-for {
-i := strings.Index(s, "<think>")
-if i < 0 {
-return strings.TrimSpace(s)
-}
-j := strings.Index(s[i:], "</think>")
-if j < 0 {
-return strings.TrimSpace(s[:i])
-}
-s = s[:i] + s[i+j+len("</think>"):]
-}
-}
-func truncateRunes(s string, max int) string {
-r := []rune(s)
-if len(r) <= max {
-return s
-}
-return string(r[:max]) + "..."
-}
-func coderMsgChars(m map[string]interface{}) int {
-n := len(extractText(m["content"])) + 48
-if tcs, ok := m["tool_calls"]; ok {
-if b, err := json.Marshal(tcs); err == nil {
-n += len(b)
-}
-}
-return n
-}
-func trimCoderMessages(msgs []map[string]interface{}, maxChars int) ([]map[string]interface{}, bool) {
-total := func() int {
-s := 0
-for _, m := range msgs {
-s += coderMsgChars(m)
-}
-return s
-}
-trimmed := false
-for i := 2; i < len(msgs)-2 && total() > maxChars; i++ {
-if msgs[i]["role"] != "tool" {
-continue
-}
-body, ok := msgs[i]["content"].(string)
-if !ok {
-continue
-}
-if idx := strings.LastIndex(body, "[File stats:"); idx >= 0 {
-header := strings.TrimSpace(body[idx:])
-if nl := strings.IndexByte(header, '\n'); nl >= 0 {
-header = strings.TrimSpace(header[:nl])
-}
-if body != header {
-msgs[i]["content"] = header
-trimmed = true
-}
-}
-}
-for len(msgs) > 4 && total() > maxChars {
-dropEnd := 3
-if msgs[2]["role"] == "assistant" {
-for dropEnd < len(msgs)-2 && msgs[dropEnd]["role"] == "tool" {
-dropEnd++
-}
-}
-if dropEnd >= len(msgs)-1 {
-break
-}
-msgs = append(msgs[:2], msgs[dropEnd:]...)
-trimmed = true
-}
-return msgs, trimmed
+	if a > b {
+		return a
+	}
+	return b
 }
 
+var coderLinePrefixRe = regexp.MustCompile(`(?m)^L\d+:\s?`)
+var coderXMLParamRe = regexp.MustCompile(`(?s)<parameter=([A-Za-z0-9_]+)>(.*?)</parameter>`)
+
+func stripCoderLinePrefixes(s string) string {
+	return coderLinePrefixRe.ReplaceAllString(s, "")
+}
+func stripThinkBlocks(s string) string {
+	for {
+		i := strings.Index(s, "<think>")
+		if i < 0 {
+			return strings.TrimSpace(s)
+		}
+		j := strings.Index(s[i:], "</think>")
+		if j < 0 {
+			return strings.TrimSpace(s[:i])
+		}
+		s = s[:i] + s[i+j+len("</think>"):]
+	}
+}
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
+}
+func coderMsgChars(m map[string]interface{}) int {
+	n := len(extractText(m["content"])) + 48
+	if tcs, ok := m["tool_calls"]; ok {
+		if b, err := json.Marshal(tcs); err == nil {
+			n += len(b)
+		}
+	}
+	return n
+}
+func trimCoderMessages(msgs []map[string]interface{}, maxChars int) ([]map[string]interface{}, bool) {
+	total := func() int {
+		s := 0
+		for _, m := range msgs {
+			s += coderMsgChars(m)
+		}
+		return s
+	}
+	trimmed := false
+	for i := 2; i < len(msgs)-2 && total() > maxChars; i++ {
+		if msgs[i]["role"] != "tool" {
+			continue
+		}
+		body, ok := msgs[i]["content"].(string)
+		if !ok {
+			continue
+		}
+		if idx := strings.LastIndex(body, "[File stats:"); idx >= 0 {
+			header := strings.TrimSpace(body[idx:])
+			if nl := strings.IndexByte(header, '\n'); nl >= 0 {
+				header = strings.TrimSpace(header[:nl])
+			}
+			if body != header {
+				msgs[i]["content"] = header
+				trimmed = true
+			}
+		}
+	}
+	for len(msgs) > 4 && total() > maxChars {
+		dropEnd := 3
+		if msgs[2]["role"] == "assistant" {
+			for dropEnd < len(msgs)-2 && msgs[dropEnd]["role"] == "tool" {
+				dropEnd++
+			}
+		}
+		if dropEnd >= len(msgs)-1 {
+			break
+		}
+		msgs = append(msgs[:2], msgs[dropEnd:]...)
+		trimmed = true
+	}
+	return msgs, trimmed
+}
 
 type coderInspireMsg struct {
 	Role    string `json:"role"`
@@ -2506,7 +2757,9 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 	ring0 := s.buildRing0RootPrefix(strings.TrimSpace(req.Repo), lastUserForRing0)
 	msgs := make([]map[string]any, 0, len(req.Messages)+3)
 	mergedSys := strings.TrimSpace(ring0 + "\n\n" + sysPrompt)
-	if mergedSys != "" { msgs = append(msgs, map[string]any{"role": "system", "content": mergedSys}) }
+	if mergedSys != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": mergedSys})
+	}
 	for _, m := range req.Messages {
 		text := strings.TrimSpace(extractText(m.Content))
 		if text == "" && !contentHasImageURL(m.Content) {
@@ -2634,7 +2887,7 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 	}
 	var parsed struct {
 		Choices []struct {
-							Message struct {
+			Message struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
@@ -2669,7 +2922,6 @@ func (s *ProxyServer) handleCoderInspire(w http.ResponseWriter, r *http.Request)
 		"target_node":   targetNode,
 	})
 }
-
 
 var allowedBatchOps = map[string]bool{
 	"map_symbols":    true,
@@ -2934,8 +3186,8 @@ func compactCoderMessagesSAC(msgs []map[string]interface{}, card *SACStateCard, 
 	if len(msgs) == 0 {
 		return msgs
 	}
-	if maxChars <= 0 {
-		maxChars = 6400
+	if maxChars <= 6400 {
+		maxChars = 10500
 	}
 	rendered := card.Render()
 	baseSys := extractText(msgs[0]["content"])
@@ -2951,7 +3203,7 @@ func compactCoderMessagesSAC(msgs []map[string]interface{}, card *SACStateCard, 
 	if headerEnd < len(msgs) && msgs[headerEnd]["role"] == "user" {
 		headerEnd++
 	}
-	for i := headerEnd; i < len(msgs)-3; i++ {
+	for i := headerEnd; i < len(msgs)-5; i++ {
 		if msgs[i]["role"] != "tool" {
 			continue
 		}
@@ -3400,7 +3652,7 @@ func buildGroundingReceipt(job JobTask, execs []coderToolReceipt, verifyErr, for
 	verifyStatus := "NONE"
 	cmdStatus := "none"
 	anyVerifyFail := false
-	anyCmdFail := false
+	lastCmdFail := false
 	for _, ex := range execs {
 		if ex.Tool == "patch_file" || ex.Tool == "replace_lines" || ex.Tool == "batch_ops" {
 			if ex.VerifyErr {
@@ -3415,12 +3667,11 @@ func buildGroundingReceipt(job JobTask, execs []coderToolReceipt, verifyErr, for
 		}
 		if ex.Tool == "run_cmd" {
 			if ex.OK {
-				if !anyCmdFail {
-					cmdStatus = "PASS"
-				}
+				cmdStatus = "PASS"
+				lastCmdFail = false
 			} else {
-				anyCmdFail = true
 				cmdStatus = "FAIL"
+				lastCmdFail = true
 			}
 		}
 	}
@@ -3432,7 +3683,7 @@ func buildGroundingReceipt(job JobTask, execs []coderToolReceipt, verifyErr, for
 		checks = truncateRunes(verifyErr, 180)
 	}
 	mood := "[thinking]"
-	if verifyErr != "" || anyVerifyFail || anyCmdFail {
+	if verifyErr != "" || anyVerifyFail || lastCmdFail {
 		mood = "[alert]"
 	} else if editsOK > 0 || verifyErr == "" {
 		mood = "[happy]"

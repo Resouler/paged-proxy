@@ -1,1 +1,0 @@
-- [2027-01-02] 1 (go.mod): missing required token "go build ./..." in go.mod
