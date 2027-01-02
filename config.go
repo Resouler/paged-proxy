@@ -13,7 +13,7 @@ import (
 const HardcodedMinVaultTTLMinutes = 5
 const (
 	defaultCoderWorkerStyle   = "Use scan_file first to locate target lines, then read_lines for the exact ~80-150 lines around the target, then immediately apply replace_lines or patch_file.\nDo NOT waste turns re-reading the same lines or writing shell scripts to read files. Make concrete edits quickly."
-	defaultCoderPlannerStyle  = "Decompose into 3–4 small, single-block subtasks of <=80 lines each."
+	defaultCoderPlannerStyle = "Decompose into the maximum number of atomic, single-file or single-function subtasks (1 target_file and <=80 lines per subtask). Set mode='read' with require_edit=false for audit/inspection tasks, and mode='edit' with require_edit=true for code changes."
 	defaultCoderRetryTemplate = "Previous attempt failed ({{error}}). Read ONLY the target line range ({{line_hint}}) with read_lines, then immediately apply the edit using replace_lines or patch_file."
 )
 
